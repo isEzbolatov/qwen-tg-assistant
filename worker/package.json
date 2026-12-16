@@ -1,0 +1,17 @@
+{
+  "name": "qwen-tg-assistant-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run types && npm run typecheck && npm run test"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.12.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.174.0"
+  }
+}

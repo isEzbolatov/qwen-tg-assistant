@@ -1,88 +1,68 @@
 # Qwen Telegram Assistant
 
-Личный ИИ-помощник в Telegram для круглосуточной работы **полностью бесплатно и без привязки банковской карты**:
-- **Модели ИИ с авто-фолбэком:** `qwen/qwen4-35b-a3b` (NVIDIA NIM) → `qwen/qwen3.8-27b` (Groq) → `nvidia/nemotron-3-ultra-550b-a55b` (NVIDIA NIM) → `gemini-flash-latest` (Google AI Studio) → `openrouter/free` (OpenRouter).
-- **Голос и фото:** расшифровка голосовых через Groq Whisper (`whisper-large-v3-turbo`), распознавание изображений через изолированную Vision-цепь (`nemotron-3.5-super-vl-120b` → `qwen3.8-27b` → `openrouter/free`).
-- **Долгая память и поиск:** ручные команды + фоновое извлечение фактов (`AUTO_LEARN`, без расхода дневной квоты OpenRouter), веб-поиск через DuckDuckGo (`ddgs`) с защитой от prompt-инъекций.
-- **Напоминания и дайджест:** одноразовые и `daily` напоминания, утренний дайджест в часовом поясе пользователя и кэш пробуждения для экономии квоты Neon Postgres (`100 CU-ч/мес`).
+Личный ИИ-помощник в Telegram для круглосуточной работы **полностью бесплатно и без привязки банковской карты**. Основной продовый контур перенесён в `worker/` на **Cloudflare Workers Free + D1 + Workers AI + Cron Trigger (`*/5 * * * *`)**, а прежняя Python-версия в `bot/` сохранена для локального запуска.
+
+## Возможности (Cloudflare Workers Free)
+- **Умные бесплатные модели с авто-фолбэком (`smart`):** `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) → `openai/gpt-oss-120b` (Groq → Workers AI) → `qwen/qwen3.8-27b` (Groq → Workers AI) → `gemini-flash-latest` → `openrouter/free`, плюс адаптивный бюджет контекста (`<= 5200` входных токенов для Groq `8000 TPM`).
+- **Инструменты в ходе диалога:** автономный цикл поиска в сети (`Tavily` опционально → DuckDuckGo `HTMLRewriter` → Wikipedia API), чтение полных веб-страниц по URL (`read_webpage` с SSRF-защитой), создание напоминаний и управление памятью (`save_memory` / `delete_memory`).
+- **Мультимодальность и документы:** голос (`Groq Whisper` → `@cf/openai/whisper-large-v3-turbo`), фото (изолированная vision-цепь), PDF до `4 MiB` (`env.AI.toMarkdown()`) и текстовые/кодовые файлы до `256 КБ`.
+- **Долгая память и расписание:** ручные команды + фоновое обучение `AUTO_LEARN`, одноразовые и `daily` напоминания, утренний дайджест в часовом поясе пользователя через Cron Trigger.
 
 ## Команды бота
 
 - `/start`, `/help` — приветствие и справка по возможностям
+- `/think <вопрос>` — глубокий пошаговый разбор сложной задачи
 - `/remember <текст>` — сохранить факт, правило (`rule: ...`) или знание (`knowledge: ...`)
 - `/memory`, `/forget <id | all>` — просмотр и удаление записей памяти
 - `/reset` — очистить историю диалога (долговременная память остаётся)
-- `/model [алиас | default]` — текущая модель или переключение (`qwen4`, `qwen3.8`, `gemini`, `ultra`, `nemotron`, `gemma`)
+- `/model [алиас | default]` — текущая модель или переключение (`smart`, `ultra`, `gpt120`, `qwen`, `cf`, `gemini`, `gemma`, `default`)
 - `/search <запрос>` — веб-поиск со сводкой и ссылками
-- `/remind <когда> | <текст>` — напоминание (`15m`, `18:30`, `завтра 09:00`, `2026-12-20 14:00`, `daily 09:00`)
+- `/remind <когда> | <текст>` — напоминание (`15m`, `через 30 мин`, `18:30`, `завтра 09:00`, `2026-12-20 14:00`, `daily 09:00`)
 - `/reminders`, `/delremind <id>` — список и удаление напоминаний
 - `/tz [пояс]` — часовой пояс (`Europe/Moscow`, `MSK`, `UTC+3`)
 - `/digest [HH:MM | on | off]` — настройка утреннего дайджеста
 
 ---
 
-## Локальный запуск (Windows / macOS / Linux)
+## Деплой на Cloudflare Workers Free (`worker/`)
 
-1. Скопируй `.env.example` в `.env` и заполни минимум `TELEGRAM_BOT_TOKEN`, `ALLOWED_USER_IDS` и хотя бы один ИИ-ключ (`NVIDIA_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY` или `OPENROUTER_API_KEY`).
-2. Оставь `BOT_MODE=polling` и пустой `DATABASE_URL` (будет использоваться локальная SQLite `data/assistant.db`).
-3. Запусти бота:
+1. Установи зависимости и прогони полную локальную проверку (генерация типов Wrangler, TypeScript и Miniflare Vitest):
    ```powershell
-   .\.venv\Scripts\python.exe -m bot.main
+   cd worker
+   npm install
+   npm run check
    ```
-
-Проверка качества и тестов:
-```powershell
-.\.venv\Scripts\ruff.exe check .
-.\.venv\Scripts\mypy.exe bot tests
-.\.venv\Scripts\pytest.exe -v
-```
+2. Создай базу D1 и впиши полученный `database_id` в `worker/wrangler.jsonc`:
+   ```powershell
+   npx wrangler d1 create qwen-tg-assistant-db
+   npx wrangler d1 migrations apply qwen-tg-assistant-db --remote
+   ```
+3. Загрузи секреты в Cloudflare (значения никуда не коммитятся):
+   ```powershell
+   npx wrangler secret put TELEGRAM_BOT_TOKEN
+   npx wrangler secret put WEBHOOK_SECRET
+   npx wrangler secret put ALLOWED_USER_IDS
+   npx wrangler secret put GROQ_API_KEY
+   npx wrangler secret put OPENROUTER_API_KEY
+   npx wrangler secret put GEMINI_API_KEY
+   ```
+   *(Опционально `TAVILY_API_KEY` для приоритетного поиска.)*
+4. Задеплой Worker (Cron `*/5 * * * *` подхватится автоматически) и привяжи вебхук Telegram:
+   ```powershell
+   npx wrangler deploy --dry-run
+   npx wrangler deploy
+   ```
+   Затем вызови Telegram `setWebhook` на `https://<твой-worker>.workers.dev/webhook` с параметром `secret_token=<WEBHOOK_SECRET>` (Telegram будет передавать его в заголовке `X-Telegram-Bot-Api-Secret-Token`).
 
 ---
 
-## Бесплатный деплой 24/7 без карты
+## Локальная Python-версия (`bot/`, архив / совместимость)
 
-### 1. Получи бесплатные API-ключи (вход через Google)
-
-1. **Groq** (`GROQ_API_KEY` — Qwen 3.8 + голосовые Whisper):
-   - Открой https://console.groq.com/ → *Continue with Google*.
-   - Перейди в **API Keys → Create API Key** и сохрани ключ `gsk_...`.
-2. **NVIDIA NIM** (`NVIDIA_API_KEY` — Qwen 4 35B и Nemotron 550B/VL):
-   - Открой https://build.nvidia.com/ → войди через Google / email и подтверди номер по SMS (карта не нужна).
-   - Открой любую модель (например `qwen/qwen4-35b-a3b`) → **Get API Key** и сохрани `nvapi-...`.
-   - *(Если SMS не проходит — ключ можно не указывать: бот автоматически начнёт с Groq Qwen 3.8 и OpenRouter.)*
-3. **OpenRouter** (`OPENROUTER_API_KEY` — резерв `:free`):
-   - Открой https://openrouter.ai/ → *Sign in with Google* → **Keys → Create Key** (`sk-or-...`).
-
-### 2. База данных Neon Postgres Free (100 CU-ч/мес, без карты)
-
-1. Зарегистрируйся на https://neon.tech/ через Google.
-2. Создай проект (ближайший регион, например EU Frankfurt).
-3. Скопируй **Connection string** вида `postgresql://...?sslmode=require` в переменную `DATABASE_URL`.
-   - Бот автоматически очищает `channel_binding` и включает SSL.
-   - Кэш `SchedulerService` хранит время ближайшего события в RAM, поэтому Neon засыпает через 5 минут простоя и укладывается в ~5–15 CU-ч/мес из 100 доступных.
-
-### 3. Веб-сервис Render Free (`BOT_MODE=webhook`)
-
-1. Залей репозиторий в GitHub (**не** коммить `.env`, файл уже в `.gitignore`).
-2. Открой https://dashboard.render.com/ → *Continue with Google* → **New → Blueprint** (или **Web Service** из GitHub с `render.yaml`).
-3. Заполни переменные окружения:
-   - `BOT_MODE=webhook`
-   - `WEBHOOK_BASE_URL=https://<твой-сервис>.onrender.com`
-   - `WEBHOOK_PATH=/webhook`
-   - `WEBHOOK_SECRET=<случайная строка A-Za-z0-9_- >`
-   - `TICK_SECRET=<длинный случайный секрет>`
-   - `TELEGRAM_BOT_TOKEN`, `ALLOWED_USER_IDS`, `DATABASE_URL`, `NVIDIA_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`
-4. После деплоя проверь `https://<твой-сервис>.onrender.com/health` — должен вернуться `{"status": "ok"}`.
-
-### 4. Внешний пульс `cron-job.org` (будильник раз в 5 минут)
-
-Render Free усыпляет сервис через 15 минут без HTTP-трафика, но входящее сообщение в Telegram или запрос от `cron-job.org` мгновенно его пробуждают.
-
-1. Зарегистрируйся на https://cron-job.org/ через Google.
-2. Создай задание №1 (напоминания и дайджест):
-   - **URL:** `https://<твой-сервис>.onrender.com/tick`
-   - **Schedule:** каждые `5` минут
-   - **Request method:** `POST`
-   - **Headers:** `X-Tick-Secret: <твой TICK_SECRET>`
-   - Эндпоинт проверяет секрет только в заголовке, сразу отвечает `202 Accepted` (укладывается в лимит 30с cron-job.org) и не будит Neon вхолостую.
-3. Опционально создай задание №2 на `GET https://<твой-сервис>.onrender.com/health` раз в 10 минут для прогрева контейнера.
+1. Скопируй `.env.example` в `.env` и заполни нужные ключи при `BOT_MODE=polling`.
+2. Запуск и тесты:
+   ```powershell
+   .\.venv\Scripts\python.exe -m bot.main
+   .\.venv\Scripts\ruff.exe check .
+   .\.venv\Scripts\mypy.exe bot tests
+   .\.venv\Scripts\pytest.exe -v
+   ```

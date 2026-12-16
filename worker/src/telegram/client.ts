@@ -1,0 +1,163 @@
+import { readBodyLimited } from "../services/webpage";
+import { maskBotToken, splitMessage } from "./formatting";
+
+export class TelegramFileTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = new.target.name;
+  }
+}
+
+export class TelegramClientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = new.target.name;
+  }
+}
+
+export interface TelegramSender {
+  sendMessageSafe(chatId: number, text: string): Promise<void>;
+  sendChatAction(chatId: number, action?: "typing"): Promise<void>;
+}
+
+interface GetFileResponse {
+  ok?: boolean;
+  result?: { file_path?: string; file_size?: number };
+}
+
+function formatByteLimit(maxBytes: number): string {
+  return maxBytes < 1024 * 1024
+    ? `${Math.max(1, Math.round(maxBytes / 1024))} КБ`
+    : `${Math.round(maxBytes / (1024 * 1024))} МБ`;
+}
+
+function isSafeFilePath(filePath: string): boolean {
+  return Boolean(filePath) && !filePath.includes("..") && !/[\\?#%\x00-\x1f]/.test(filePath);
+}
+
+/** Thin Telegram Bot HTTP client with chunking, Markdown fallback, streaming size guard, and token masking. */
+export class TelegramClient implements TelegramSender {
+  constructor(
+    private readonly botToken: string,
+    private readonly fetchFn: typeof fetch = fetch,
+  ) {}
+
+  private logApiError(event: string, err: unknown, extra?: Record<string, unknown>): void {
+    const raw = err instanceof Error ? `${err.name}:${err.message}` : "FetchError";
+    console.error(JSON.stringify({ event, ...extra, detail: maskBotToken(raw).slice(0, 160) }));
+  }
+
+  private async postMethod(method: string, body: Record<string, unknown>, timeoutMs: number): Promise<Response> {
+    try {
+      return await this.fetchFn(`https://api.telegram.org/bot${this.botToken}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      this.logApiError("telegram_api_error", err, { method });
+      throw new TelegramClientError(`Telegram ${method} request failed`);
+    }
+  }
+
+  private async sendChunk(chatId: number, chunk: string, useMarkdown: boolean): Promise<boolean> {
+    const payload: Record<string, unknown> = { chat_id: chatId, text: chunk };
+    if (useMarkdown) payload.parse_mode = "Markdown";
+
+    const resp = await this.postMethod("sendMessage", payload, 8_000);
+    if (resp.status === 200) {
+      await resp.body?.cancel().catch(() => {});
+      return true;
+    }
+    if (useMarkdown && resp.status === 400) {
+      const errBody = await resp.text().catch(() => "");
+      if (errBody.toLowerCase().includes("parse")) return false;
+      console.error(JSON.stringify({ event: "telegram_api_error", method: "sendMessage", status: 400 }));
+      throw new TelegramClientError("Telegram sendMessage rejected (400)");
+    }
+    await resp.body?.cancel().catch(() => {});
+    console.error(JSON.stringify({ event: "telegram_api_error", method: "sendMessage", status: resp.status }));
+    throw new TelegramClientError(`Telegram sendMessage failed (${resp.status})`);
+  }
+
+  async sendMessageSafe(chatId: number, text: string): Promise<void> {
+    for (const chunk of splitMessage(text)) {
+      if (!chunk.trim()) continue;
+      const sent = await this.sendChunk(chatId, chunk, true);
+      if (!sent) await this.sendChunk(chatId, chunk, false);
+    }
+  }
+
+  async sendChatAction(chatId: number, action: "typing" = "typing"): Promise<void> {
+    try {
+      const resp = await this.postMethod("sendChatAction", { chat_id: chatId, action }, 4_000);
+      await resp.body?.cancel().catch(() => {});
+    } catch {
+      // Typing indicator is best-effort and must never fail message handling.
+    }
+  }
+
+  async downloadFileLimited(
+    fileId: string,
+    declaredSize: number | undefined,
+    maxBytes: number,
+  ): Promise<Uint8Array> {
+    const limitLabel = formatByteLimit(maxBytes);
+    if (declaredSize !== undefined && declaredSize > maxBytes) {
+      throw new TelegramFileTooLargeError(`Файл превышает лимит ${limitLabel}.`);
+    }
+
+    const metaResp = await this.postMethod("getFile", { file_id: fileId }, 6_000);
+    if (metaResp.status !== 200) {
+      await metaResp.body?.cancel().catch(() => {});
+      throw new TelegramClientError(`Telegram getFile failed (${metaResp.status})`);
+    }
+    let meta: GetFileResponse | null = null;
+    try {
+      meta = (await metaResp.json()) as GetFileResponse | null;
+    } catch (err) {
+      this.logApiError("telegram_getfile_json_error", err);
+      throw new TelegramClientError("Telegram getFile returned invalid JSON");
+    }
+    const rawPath = meta?.ok && typeof meta.result?.file_path === "string" ? meta.result.file_path.replace(/^\/+/, "") : "";
+    if (!isSafeFilePath(rawPath)) {
+      throw new TelegramClientError("Telegram getFile returned invalid file_path");
+    }
+    if (typeof meta?.result?.file_size === "number" && meta.result.file_size > maxBytes) {
+      throw new TelegramFileTooLargeError(`Файл превышает лимит ${limitLabel}.`);
+    }
+
+    let fileResp: Response;
+    try {
+      fileResp = await this.fetchFn(`https://api.telegram.org/file/bot${this.botToken}/${rawPath}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (err) {
+      this.logApiError("telegram_file_error", err);
+      throw new TelegramClientError("Telegram file download failed");
+    }
+
+    if (fileResp.status !== 200) {
+      await fileResp.body?.cancel().catch(() => {});
+      throw new TelegramClientError(`Telegram file download HTTP ${fileResp.status}`);
+    }
+    const contentLen = Number(fileResp.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      await fileResp.body?.cancel().catch(() => {});
+      throw new TelegramFileTooLargeError(`Файл превышает лимит ${limitLabel}.`);
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await readBodyLimited(fileResp.body, maxBytes + 1);
+    } catch (err) {
+      this.logApiError("telegram_stream_error", err);
+      throw new TelegramClientError("Telegram file stream failed");
+    }
+    if (bytes.byteLength > maxBytes) {
+      throw new TelegramFileTooLargeError(`Файл превышает лимит ${limitLabel}.`);
+    }
+    return bytes;
+  }
+}

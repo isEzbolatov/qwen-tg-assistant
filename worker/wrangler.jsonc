@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "qwen-tg-assistant",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-16",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "qwen-tg-assistant-db",
+      "database_id": "cdeef883-02af-474c-8394-020364e947f7",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    "DEFAULT_MODEL": "smart",
+    "DEFAULT_TIMEZONE": "Europe/Moscow",
+    "DEFAULT_DIGEST_TIME": "09:00",
+    "MAX_HISTORY_MESSAGES": "20",
+    "AUTO_LEARN": "true"
+  }
+}
