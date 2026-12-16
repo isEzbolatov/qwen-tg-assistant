@@ -1,4 +1,4 @@
-import type { ReminderInterval } from "../storage/models";
+import { validateCalendarDate, type ReminderInterval } from "../storage/models";
 
 export interface LocalDateParts {
   readonly year: number;
@@ -68,13 +68,6 @@ export function getLocalParts(utcDate: Date, timeZone: string): LocalDateParts {
   };
 }
 
-function validateCalendarDate(year: number, month: number, day: number): void {
-  const d = new Date(Date.UTC(year, month - 1, day));
-  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
-    throw new Error("Некорректная календарная дата.");
-  }
-}
-
 function addDays(year: number, month: number, day: number, delta: number): { year: number; month: number; day: number } {
   const d = new Date(Date.UTC(year, month - 1, day + delta));
   return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
@@ -94,7 +87,9 @@ function localWallTimeToUtc(
   minute: number,
   timeZone: string,
 ): Date {
-  validateCalendarDate(year, month, day);
+  if (!validateCalendarDate(year, month, day)) {
+    throw new Error("Некорректная календарная дата.");
+  }
   const wallMs = Date.UTC(year, month - 1, day, hour, minute, 0);
   const pass1 = wallMs - zoneOffsetMs(wallMs, timeZone);
   const pass2 = wallMs - zoneOffsetMs(pass1, timeZone);
@@ -269,19 +264,4 @@ export function nextDigestUtc(timeZone: string, digestHhmm: string, nowUtc: Date
   const p = getLocalParts(nowUtc, timeZone);
   const target = alreadySentToday ? addDays(p.year, p.month, p.day, 1) : { year: p.year, month: p.month, day: p.day };
   return localWallTimeToUtc(target.year, target.month, target.day, hh ?? 9, mm ?? 0, timeZone);
-}
-
-export function buildDigestPrompts(
-  localParts: LocalDateParts,
-  todayLines: readonly string[],
-): { prompt: string; fallback: string } {
-  const dateRu = `${pad2(localParts.day)}.${pad2(localParts.month)}.${localParts.year}`;
-  const dateIso = `${localParts.year}-${pad2(localParts.month)}-${pad2(localParts.day)}`;
-  const items = todayLines.length > 0 ? todayLines.join("\n") : "- На сегодня напоминаний нет.";
-  return {
-    fallback: `Доброе утро! (${dateRu})\nПлан на сегодня:\n${items}`,
-    prompt:
-      `Сформируй короткий бодрый утренний дайджест на русском на ${dateIso}.\n` +
-      `Напоминания на сегодня:\n${items}\nУложись в 4–6 предложений.`,
-  };
 }

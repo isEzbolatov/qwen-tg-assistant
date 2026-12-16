@@ -1,4 +1,4 @@
-import { AssistantError, type AssistantService } from "../services/assistant";
+import { AssistantError, type AssistantResult, type AssistantService } from "../services/assistant";
 import type { MemoryService } from "../services/memory";
 import { formatLocalDateTime } from "../services/scheduleParse";
 import type { SchedulerService } from "../services/scheduler";
@@ -22,7 +22,32 @@ export interface CommandDeps {
   readonly scheduler: SchedulerService;
 }
 
-/** Handles `/search`, `/remind`, `/reminders`, `/delremind`, `/tz`, and `/digest`. */
+export async function sendAssistantResult(telegram: TelegramSender, chatId: number, res: AssistantResult): Promise<void> {
+  await telegram.sendMessageSafe(chatId, res.reply);
+  for (const photo of res.photos ?? []) {
+    await telegram.sendPhoto(chatId, photo.pngBytes, photo.caption);
+  }
+}
+
+export async function runAssistantCommand(
+  chatId: number,
+  deps: CommandDeps,
+  action: () => Promise<AssistantResult>,
+  fallbackError: string,
+): Promise<CommandResult> {
+  await deps.telegram.sendChatAction(chatId, "typing");
+  try {
+    const res = await action();
+    await sendAssistantResult(deps.telegram, chatId, res);
+    return res.backgroundTask ? { handled: true, backgroundTask: res.backgroundTask } : { handled: true };
+  } catch (err) {
+    const msg = err instanceof AssistantError ? err.message : fallbackError;
+    await deps.telegram.sendMessageSafe(chatId, msg);
+    return { handled: true };
+  }
+}
+
+/** Handles `/search`, `/plan`, `/tasks`, `/done`, `/checkins`, `/remind`, `/reminders`, `/delremind`, `/tz`, `/digest`. */
 export async function handleSchedulerCommand(
   cmd: ParsedCommand,
   chatId: number,
@@ -36,28 +61,85 @@ export async function handleSchedulerCommand(
       await deps.telegram.sendMessageSafe(chatId, "Использование: `/search <поисковый запрос>`.");
       return { handled: true };
     }
-    await deps.telegram.sendChatAction(chatId, "typing");
-    try {
-      const res = await deps.assistant.searchAndSummarize(userId, query, deadlineMs);
-      await deps.telegram.sendMessageSafe(chatId, res.reply);
-      return res.backgroundTask ? { handled: true, backgroundTask: res.backgroundTask } : { handled: true };
-    } catch (err) {
-      const msg = err instanceof AssistantError ? err.message : "Не удалось выполнить поиск.";
-      await deps.telegram.sendMessageSafe(chatId, msg);
+    return runAssistantCommand(chatId, deps, () => deps.assistant.searchAndSummarize(userId, query, deadlineMs), "Не удалось выполнить поиск.");
+  }
+
+  if (cmd.name === "plan") {
+    return runAssistantCommand(chatId, deps, () => deps.assistant.planDay(userId, cmd.args, deadlineMs), "Не удалось составить план дня.");
+  }
+
+  if (cmd.name === "tasks") {
+    if (!cmd.args) {
+      const items = await deps.scheduler.listTasks(userId, "todo");
+      if (items.length === 0) {
+        await deps.telegram.sendMessageSafe(chatId, "Активных задач пока нет. Просто скажи голосом, что нужно сделать!");
+        return { handled: true };
+      }
+      const lines = ["*Активные задачи:*"];
+      for (const t of items) {
+        const when = [t.dueDate, t.dueTime].filter(Boolean).join(" ");
+        lines.push(`\`#${t.id}\` [${t.priority}] ${t.title}${when ? ` (${when})` : ""}`);
+      }
+      await deps.telegram.sendMessageSafe(chatId, lines.join("\n"));
       return { handled: true };
     }
+    try {
+      const id = await deps.scheduler.addTask(userId, cmd.args);
+      await deps.telegram.sendMessageSafe(chatId, `Задача \`#${id}\` добавлена: ${cmd.args}`);
+    } catch (err) {
+      await deps.telegram.sendMessageSafe(chatId, toSafeUserError(err, "Не удалось добавить задачу."));
+    }
+    return { handled: true };
+  }
+
+  if (cmd.name === "done") {
+    const taskId = parsePositiveIntId(cmd.args);
+    if (taskId === null) {
+      await deps.telegram.sendMessageSafe(chatId, "Укажи ID задачи (например `/done 3`).");
+      return { handled: true };
+    }
+    const ok = await deps.scheduler.completeTask(userId, taskId);
+    await deps.telegram.sendMessageSafe(chatId, ok ? `Задача \`#${taskId}\` выполнена!` : `Задача \`#${taskId}\` не найдена.`);
+    return { handled: true };
+  }
+
+  if (cmd.name === "checkins") {
+    if (!cmd.args) {
+      const s = await deps.scheduler.getCheckinSettings(userId);
+      const state = s.enabled ? "включены" : "выключены";
+      await deps.telegram.sendMessageSafe(
+        chatId,
+        `Проактивные чек-ины: *${state}*\nУтро: \`${s.morning}\` | День: \`${s.midday}\` | Вечер: \`${s.evening}\``,
+      );
+      return { handled: true };
+    }
+    try {
+      const parts = cmd.args.split(/\s+/).filter(Boolean);
+      const lower = parts[0]?.toLowerCase();
+      let patch: { enabled?: boolean; morning?: string; midday?: string; evening?: string };
+      if (parts.length === 1 && (lower === "on" || lower === "вкл")) patch = { enabled: true };
+      else if (parts.length === 1 && (lower === "off" || lower === "выкл")) patch = { enabled: false };
+      else if (parts.length === 1) patch = { enabled: true, morning: parts[0] };
+      else if (parts.length === 3) patch = { enabled: true, morning: parts[0], midday: parts[1], evening: parts[2] };
+      else throw new Error("Укажи `on`, `off`, одно время утра или три времени `09:00 14:00 21:00`.");
+      const next = await deps.scheduler.setCheckinSettings(userId, patch);
+      const state = next.enabled ? "включены" : "выключены";
+      await deps.telegram.sendMessageSafe(
+        chatId,
+        `Чек-ины: *${state}* (${next.morning}, ${next.midday}, ${next.evening}).`,
+      );
+    } catch (err) {
+      await deps.telegram.sendMessageSafe(chatId, toSafeUserError(err, "Укажи `on`, `off` или три времени `09:00 14:00 21:00`."));
+    }
+    return { handled: true };
   }
 
   if (cmd.name === "remind") {
     try {
       const rem = await deps.scheduler.scheduleReminderFromCommand(userId, cmd.args);
       const tz = await deps.scheduler.getTimezone(userId);
-      const localDt = formatLocalDateTime(rem.runAtUtc, tz);
       const suffix = rem.rruleInterval === "daily" ? " (ежедневно)" : "";
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        `Напоминание \`#${rem.id}\` на \`${localDt}\` (${tz})${suffix}: ${rem.text}`,
-      );
+      await deps.telegram.sendMessageSafe(chatId, `Напоминание \`#${rem.id}\` на \`${formatLocalDateTime(rem.runAtUtc, tz)}\` (${tz})${suffix}: ${rem.text}`);
     } catch (err) {
       await deps.telegram.sendMessageSafe(chatId, toSafeUserError(err, "Не удалось создать напоминание."));
     }
@@ -67,10 +149,7 @@ export async function handleSchedulerCommand(
   if (cmd.name === "reminders") {
     const items = await deps.scheduler.listReminders(userId);
     if (items.length === 0) {
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        "Активных напоминаний нет. Добавь через `/remind 15m | Проверить почту`.",
-      );
+      await deps.telegram.sendMessageSafe(chatId, "Активных напоминаний нет.");
       return { handled: true };
     }
     const tz = await deps.scheduler.getTimezone(userId);
@@ -86,30 +165,21 @@ export async function handleSchedulerCommand(
   if (cmd.name === "delremind") {
     const remId = parsePositiveIntId(cmd.args);
     if (remId === null) {
-      await deps.telegram.sendMessageSafe(chatId, "Использование: `/delremind <id>` (например `/delremind 2`).");
+      await deps.telegram.sendMessageSafe(chatId, "Использование: `/delremind <id>`.");
       return { handled: true };
     }
     const deleted = await deps.scheduler.deleteReminder(userId, remId);
-    await deps.telegram.sendMessageSafe(
-      chatId,
-      deleted ? `Напоминание \`#${remId}\` удалено.` : `Напоминание \`#${remId}\` не найдено.`,
-    );
+    await deps.telegram.sendMessageSafe(chatId, deleted ? `Напоминание \`#${remId}\` удалено.` : `Напоминание \`#${remId}\` не найдено.`);
     return { handled: true };
   }
 
   if (cmd.name === "tz") {
-    const arg = cmd.args.trim();
-    if (!arg) {
-      const current = await deps.scheduler.getTimezone(userId);
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        `Текущий часовой пояс: \`${current}\`\nСменить: \`/tz Europe/Moscow\` или \`/tz UTC+3\`.`,
-      );
+    if (!cmd.args) {
+      await deps.telegram.sendMessageSafe(chatId, `Текущий часовой пояс: \`${await deps.scheduler.getTimezone(userId)}\``);
       return { handled: true };
     }
     try {
-      const updated = await deps.scheduler.setTimezone(userId, arg);
-      await deps.telegram.sendMessageSafe(chatId, `Часовой пояс обновлён: \`${updated}\`.`);
+      await deps.telegram.sendMessageSafe(chatId, `Часовой пояс обновлён: \`${await deps.scheduler.setTimezone(userId, cmd.args)}\`.`);
     } catch (err) {
       await deps.telegram.sendMessageSafe(chatId, toSafeUserError(err, "Неизвестный часовой пояс."));
     }
@@ -117,20 +187,14 @@ export async function handleSchedulerCommand(
   }
 
   if (cmd.name === "digest") {
-    const arg = cmd.args.trim();
-    if (!arg) {
+    if (!cmd.args) {
       const s = await deps.scheduler.getDigestSettings(userId);
-      const state = s.enabled ? "включён" : "выключен";
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        `Утренний дайджест: *${state}* в \`${s.timeHhmm}\`.\nИзменить: \`/digest 09:00\`, \`/digest on\` или \`/digest off\`.`,
-      );
+      await deps.telegram.sendMessageSafe(chatId, `Утренний чек-ин/дайджест: *${s.enabled ? "включён" : "выключен"}* в \`${s.timeHhmm}\`.`);
       return { handled: true };
     }
     try {
-      const s = await deps.scheduler.setDigestSettings(userId, arg);
-      const state = s.enabled ? "включён" : "выключен";
-      await deps.telegram.sendMessageSafe(chatId, `Утренний дайджест: *${state}* (время \`${s.timeHhmm}\`).`);
+      const s = await deps.scheduler.setDigestSettings(userId, cmd.args);
+      await deps.telegram.sendMessageSafe(chatId, `Утренний чек-ин/дайджест: *${s.enabled ? "включён" : "выключен"}* (время \`${s.timeHhmm}\`).`);
     } catch (err) {
       await deps.telegram.sendMessageSafe(chatId, toSafeUserError(err, "Неверный параметр для /digest."));
     }

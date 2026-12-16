@@ -1,16 +1,27 @@
 import { AssistantError, type AssistantResult, type AssistantService, VoiceUnavailableError } from "../services/assistant";
 import type { MemoryService } from "../services/memory";
 import type { SchedulerService } from "../services/scheduler";
-import {
-  TelegramClientError,
-  TelegramFileTooLargeError,
-  type TelegramClient,
-} from "./client";
+import { TelegramClientError, TelegramFileTooLargeError, type TelegramClient } from "./client";
 import { dispatchCommand } from "./commands";
 
 export const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 export const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 export const MAX_DOC_BYTES = 5 * 1024 * 1024;
+
+const AUDIO_MIME_BY_EXT = new Map<string, string>([
+  [".mp3", "audio/mpeg"],
+  [".ogg", "audio/ogg"],
+  [".m4a", "audio/mp4"],
+  [".wav", "audio/wav"],
+  [".webm", "audio/webm"],
+]);
+const IMAGE_MIME_BY_EXT = new Map<string, string>([
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".png", "image/png"],
+  [".webp", "image/webp"],
+  [".gif", "image/gif"],
+]);
 
 export interface TelegramPhotoSize {
   readonly file_id: string;
@@ -38,6 +49,7 @@ export interface TelegramMessage {
   readonly caption?: string;
   readonly voice?: TelegramVoice;
   readonly audio?: TelegramVoice;
+  readonly video_note?: TelegramVoice;
   readonly photo?: readonly TelegramPhotoSize[];
   readonly document?: TelegramDocument;
 }
@@ -52,6 +64,12 @@ export interface ChatHandlerDeps {
   readonly assistant: AssistantService;
   readonly memory: MemoryService;
   readonly scheduler: SchedulerService;
+}
+
+function getDocExt(fileName: string): string {
+  const base = fileName.trim().split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot) : "";
 }
 
 function pickPhotoVariant(photos: readonly TelegramPhotoSize[]): TelegramPhotoSize {
@@ -77,10 +95,13 @@ async function runReply(
   await deps.telegram.sendChatAction(chatId, "typing");
   const result = await action();
   await deps.telegram.sendMessageSafe(chatId, result.reply);
+  for (const photo of result.photos ?? []) {
+    await deps.telegram.sendPhoto(chatId, photo.pngBytes, photo.caption);
+  }
   return result.backgroundTask;
 }
 
-/** Routes an authorized private Telegram message (commands, voice, photo, document, text) within deadlineMs. */
+/** Routes an authorized private Telegram message (commands, voice, video_note, photo, document, text). */
 export async function handleAuthorizedMessage(
   message: TelegramMessage,
   userId: number,
@@ -95,11 +116,13 @@ export async function handleAuthorizedMessage(
       if (cmdResult.handled) return cmdResult.backgroundTask;
     }
 
-    const audio = message.voice ?? message.audio;
-    if (audio?.file_id) {
+    const audioMedia = message.voice ?? message.audio;
+    const spoken = audioMedia ?? message.video_note;
+    if (spoken?.file_id) {
+      const fallbackMime = audioMedia ? "audio/ogg" : "video/mp4";
       return await runReply(chatId, deps, async () => {
-        const bytes = await deps.telegram.downloadFileLimited(audio.file_id, audio.file_size, MAX_VOICE_BYTES);
-        return deps.assistant.replyVoice(userId, bytes, audio.mime_type ?? "audio/ogg", deadlineMs);
+        const bytes = await deps.telegram.downloadFileLimited(spoken.file_id, spoken.file_size, MAX_VOICE_BYTES);
+        return deps.assistant.replyVoice(userId, bytes, spoken.mime_type ?? fallbackMime, deadlineMs);
       });
     }
 
@@ -115,15 +138,29 @@ export async function handleAuthorizedMessage(
 
     if (message.document?.file_id) {
       const doc = message.document;
+      const mime = (doc.mime_type ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+      const ext = getDocExt(doc.file_name ?? "");
+
+      if (mime.startsWith("audio/") || AUDIO_MIME_BY_EXT.has(ext)) {
+        const resolvedMime = mime.startsWith("audio/") ? mime : (AUDIO_MIME_BY_EXT.get(ext) ?? "audio/ogg");
+        return await runReply(chatId, deps, async () => {
+          const bytes = await deps.telegram.downloadFileLimited(doc.file_id, doc.file_size, MAX_VOICE_BYTES);
+          return deps.assistant.replyVoice(userId, bytes, resolvedMime, deadlineMs);
+        });
+      }
+
+      if ((mime.startsWith("image/") && mime !== "image/svg+xml" && mime !== "image/bmp") || IMAGE_MIME_BY_EXT.has(ext)) {
+        const resolvedMime = mime.startsWith("image/") ? mime : (IMAGE_MIME_BY_EXT.get(ext) ?? "image/jpeg");
+        return await runReply(chatId, deps, async () => {
+          const bytes = await deps.telegram.downloadFileLimited(doc.file_id, doc.file_size, MAX_PHOTO_BYTES);
+          return deps.assistant.replyPhoto(userId, bytes, resolvedMime, message.caption ?? "", deadlineMs);
+        });
+      }
+
       return await runReply(chatId, deps, async () => {
         const bytes = await deps.telegram.downloadFileLimited(doc.file_id, doc.file_size, MAX_DOC_BYTES);
         return deps.assistant.replyDocument(
-          userId,
-          doc.file_name ?? "document",
-          doc.mime_type,
-          bytes,
-          message.caption ?? "",
-          deadlineMs,
+          userId, doc.file_name ?? "document", doc.mime_type, bytes, message.caption ?? "", deadlineMs,
         );
       });
     }
@@ -135,7 +172,7 @@ export async function handleAuthorizedMessage(
 
     await deps.telegram.sendMessageSafe(
       chatId,
-      "Я понимаю текстовые сообщения, голосовые, фото и текстовые/PDF-документы.",
+      "Я понимаю текстовые сообщения, голосовые, видеокружочки, фото и любые поддерживаемые документы.",
     );
     return undefined;
   } catch (err) {
@@ -148,15 +185,11 @@ export async function handleAuthorizedMessage(
       return undefined;
     }
     if (err instanceof TelegramClientError) {
-      await deps.telegram
-        .sendMessageSafe(chatId, "Ошибка при обмене данными с Telegram. Попробуй позже.")
-        .catch(() => {});
+      await deps.telegram.sendMessageSafe(chatId, "Ошибка при обмене данными с Telegram. Попробуй позже.").catch(() => {});
       return undefined;
     }
     console.error(JSON.stringify({ event: "chat_handler_error", detail: err instanceof Error ? err.name : "Error" }));
-    await deps.telegram
-      .sendMessageSafe(chatId, "Не удалось обработать сообщение. Попробуй позже.")
-      .catch(() => {});
+    await deps.telegram.sendMessageSafe(chatId, "Не удалось обработать сообщение. Попробуй позже.").catch(() => {});
     return undefined;
   }
 }

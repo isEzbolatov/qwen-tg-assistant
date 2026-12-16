@@ -1,7 +1,7 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { D1Storage } from "../src/storage/d1";
+import { buildFtsMatchQuery, D1Storage } from "../src/storage/d1";
 
 describe("Stage 01b: D1Storage", () => {
   let storage: D1Storage;
@@ -15,6 +15,9 @@ describe("Stage 01b: D1Storage", () => {
       env.DB.prepare("DELETE FROM reminders"),
       env.DB.prepare("DELETE FROM digest_log"),
       env.DB.prepare("DELETE FROM processed_updates"),
+      env.DB.prepare("DELETE FROM consolidation_log"),
+      env.DB.prepare("DELETE FROM tasks"),
+      env.DB.prepare("DELETE FROM checkin_log"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -90,5 +93,64 @@ describe("Stage 01b: D1Storage", () => {
     await storage.markDigestSent(1, "2026-12-16");
     await storage.markDigestSent(1, "2026-12-16");
     expect(await storage.hasDigestForDate(1, "2026-12-16")).toBe(true);
+  });
+
+  it("supports FTS5 Cyrillic/Latin search, safe query escaping, delete triggers, and user isolation", async () => {
+    expect(buildFtsMatchQuery('Привет! * "тест": (ok) no OR NOT тест')).toBe('"привет" OR "тест" OR "not"');
+
+    const m1 = await storage.addMemory(1, "lesson", "Для схемы дня использовать короткие блоки и блок-схемы");
+    const m2 = await storage.addMemory(1, "knowledge", "TypeScript Cloudflare Workers D1 FTS5");
+    await storage.addMemory(2, "lesson", "Чужой секретный урок про схемы дня");
+
+    const foundCyr = await storage.searchMemories(1, 'Схемы дня: (блок-схемы)? * "!', 5);
+    expect(foundCyr.map((m) => m.id)).toEqual([m1]);
+    expect(foundCyr[0]?.category).toBe("lesson");
+
+    const foundLat = await storage.searchMemories(1, "cloudflare fts5");
+    expect(foundLat.map((m) => m.id)).toEqual([m2]);
+
+    expect(await storage.searchMemories(1, "а б в")).toEqual([]);
+    expect(await storage.searchMemories(1, "схемы", 0)).toEqual([]);
+
+    expect(await storage.deleteMemory(1, m1)).toBe(true);
+    expect(await storage.searchMemories(1, "схемы дня")).toEqual([]);
+  });
+
+  it("manages tasks, due reminders per userId, consolidation_log, and checkin_log", async () => {
+    await expect(storage.addTask(1, "   ")).rejects.toThrow();
+    await expect(storage.addTask(1, "Баг", { dueDate: "2026-02-30" })).rejects.toThrow();
+    await expect(storage.addTask(1, "Баг", { dueTime: "25:00" })).rejects.toThrow();
+    await expect(storage.addTask(1, "Баг", { priority: "urgent" as "high" })).rejects.toThrow();
+
+    const tLow = await storage.addTask(1, "Почитать", { priority: "low", dueDate: "2026-12-17", dueTime: "   " });
+    const tHigh = await storage.addTask(1, "Созвон", { priority: "high", dueDate: "2026-12-17", dueTime: "10:00" });
+    const tFuture = await storage.addTask(1, "Вечер", { priority: "normal", dueDate: "2026-12-17", dueTime: "18:00" });
+    const tOther = await storage.addTask(2, "Чужая задача", { priority: "high", dueDate: "2026-12-17", dueTime: "09:00" });
+
+    expect((await storage.listTasks(1, "todo")).map((t) => t.id)).toEqual([tHigh, tFuture, tLow]);
+    expect(await storage.completeTask(2, tHigh)).toBe(false);
+
+    const dueU1 = await storage.getDueTasks(1, "2026-12-17", "10:30");
+    expect(dueU1.map((t) => t.id)).toEqual([tHigh]);
+    await storage.markTaskReminded(2, tHigh); // wrong user ignored
+    expect((await storage.getDueTasks(1, "2026-12-17", "10:30")).map((t) => t.id)).toEqual([tHigh]);
+
+    await storage.markTaskReminded(1, tHigh);
+    expect(await storage.getDueTasks(1, "2026-12-17", "10:30")).toEqual([]);
+    expect(await storage.completeTask(1, tHigh)).toBe(true);
+    expect((await storage.listTasks(1, "done")).map((t) => t.id)).toEqual([tHigh]);
+    expect(await storage.deleteTask(1, tLow)).toBe(true);
+    expect((await storage.getDueTasks(2, "2026-12-17", "10:30")).map((t) => t.id)).toEqual([tOther]);
+
+    expect(await storage.hasConsolidationForDate(1, "2026-12-17")).toBe(false);
+    await storage.saveConsolidation(1, "2026-12-17", "Объединено 2 дубля");
+    await storage.saveConsolidation(1, "2026-12-17", "Дубль записи");
+    expect(await storage.hasConsolidationForDate(1, "2026-12-17")).toBe(true);
+    expect((await storage.getLatestConsolidation(1))?.summary).toBe("Объединено 2 дубля");
+
+    expect(await storage.hasCheckinForSlot(1, "2026-12-17", "morning")).toBe(false);
+    await storage.markCheckinSent(1, "2026-12-17", "morning");
+    expect(await storage.hasCheckinForSlot(1, "2026-12-17", "morning")).toBe(true);
+    expect(await storage.hasCheckinForSlot(1, "2026-12-17", "midday")).toBe(false);
   });
 });

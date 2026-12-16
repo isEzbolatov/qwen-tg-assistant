@@ -224,6 +224,7 @@ export class CloudflareLLMRouter implements LLMRouter {
       modelOverride: opts.modelOverride,
       isVision: Boolean(opts.imageDataUrl),
       preferFast: Boolean(opts.preferFast),
+      taskProfile: opts.taskProfile,
       allowOpenrouter: opts.allowOpenrouterFallback ?? true,
       deepThink: opts.deepThink,
     });

@@ -139,6 +139,9 @@ describe("Stage 06a: commands & schedulerCommands", () => {
       env.DB.prepare("DELETE FROM memories"),
       env.DB.prepare("DELETE FROM settings"),
       env.DB.prepare("DELETE FROM reminders"),
+      env.DB.prepare("DELETE FROM tasks"),
+      env.DB.prepare("DELETE FROM checkin_log"),
+      env.DB.prepare("DELETE FROM consolidation_log"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -148,8 +151,10 @@ describe("Stage 06a: commands & schedulerCommands", () => {
     expect(parseCommand("обычный текст")).toBeNull();
 
     const sent: string[] = [];
+    const sentPhotos: Array<{ caption: string; len: number }> = [];
     const telegram: TelegramSender = {
       async sendMessageSafe(_chatId, text) { sent.push(text); },
+      async sendPhoto(_chatId, pngBytes, caption = "") { sentPhotos.push({ caption, len: pngBytes.byteLength }); },
       async sendChatAction() {},
     };
     const seenOpts: ChatRequestOptions[] = [];
@@ -158,6 +163,14 @@ describe("Stage 06a: commands & schedulerCommands", () => {
         seenOpts.push(opts);
         if (opts.disableThinking === true) {
           return { text: '{"add":[],"delete_ids":[]}', toolCalls: [], provider: "groq", model: "openai/gpt-oss-120b" };
+        }
+        if (opts.tools && String(opts.messages.at(-1)?.content ?? "").includes("Mermaid-схему") && !seenOpts.some((c) => c.messages.some((m) => m.role === "tool"))) {
+          return {
+            text: "",
+            toolCalls: [{ id: "d1", name: "draw_diagram", argumentsJson: '{"mermaid_code":"flowchart TD\\nA-->B","caption":"Схема проекта"}' }],
+            provider: "groq",
+            model: "qwen/qwen3.8-27b",
+          };
         }
         return { text: "Ответ ИИ", toolCalls: [], provider: "groq", model: "openai/gpt-oss-120b" };
       },
@@ -169,10 +182,11 @@ describe("Stage 06a: commands & schedulerCommands", () => {
         headers: { "content-type": "application/json" },
       })) as typeof fetch;
 
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
     const memory = new MemoryService(storage, router);
-    const scheduler = new SchedulerService(storage, router, CONFIG);
+    const scheduler = new SchedulerService(storage, router, CONFIG, memory);
     const assistant = new AssistantService({
-      storage, router, memory, scheduler, search: new SearchService("", searchFetch), config: CONFIG,
+      storage, router, memory, scheduler, search: new SearchService("", searchFetch), config: CONFIG, renderDiagramFn: async () => fakePng,
     });
     const deps = { telegram, assistant, memory, scheduler };
 
@@ -192,10 +206,21 @@ describe("Stage 06a: commands & schedulerCommands", () => {
       "/start",
       "/help",
       "/remember rule: Пиши кратко",
+      "/remember lesson: Не предлагать команды",
+      "/lessons",
       "/memory",
       "/forget 1",
       "/model",
-      "/model ultra",
+      "/model auto",
+      "/model glm",
+      "/plan Фокус на деплое",
+      "/tasks Купить молоко",
+      "/tasks",
+      "/done 1",
+      "/checkins 08:30 13:30 20:30",
+      "/checkins 09:00 15:00",
+      "/checkins",
+      "/diagram Архитектура бота",
       "/tz UTC+3",
       "/digest 08:30",
       "/remind@bot 15m | Проверить",
@@ -206,12 +231,18 @@ describe("Stage 06a: commands & schedulerCommands", () => {
       "/forget all",
       "/reset",
     ]) {
-      expect((await dispatchCommand(101, 101, cmd, deps, deadline)).handled).toBe(true);
+      const r = await dispatchCommand(101, 101, cmd, deps, deadline);
+      expect(r.handled).toBe(true);
+      if (r.backgroundTask) await r.backgroundTask;
     }
 
     expect((await dispatchCommand(101, 101, "привет", deps)).handled).toBe(false);
     expect(sent.join("\n")).toContain("Доступные команды:");
-    expect(sent.join("\n")).toContain("Активная модель переключена на `ultra`");
+    expect(sent.join("\n")).toContain("Выученные уроки самообучения");
+    expect(sent.join("\n")).toContain("Задача `#1` выполнена");
+    expect(sent.join("\n")).toContain("Активная модель переключена на `glm`");
     expect(sent.join("\n")).toContain("Напоминание `#1` удалено");
+    expect(sent.join("\n")).toContain("одно время утра или три времени");
+    expect(sentPhotos).toEqual([{ caption: "Схема проекта", len: 4 }]);
   });
 });

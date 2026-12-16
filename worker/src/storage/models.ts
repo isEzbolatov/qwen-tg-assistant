@@ -1,8 +1,15 @@
-export type MemoryCategory = "rule" | "fact" | "knowledge";
-export const VALID_MEMORY_CATEGORIES: ReadonlySet<string> = new Set(["rule", "fact", "knowledge"]);
+export type MemoryCategory = "rule" | "fact" | "knowledge" | "lesson";
+export const VALID_MEMORY_CATEGORIES: ReadonlySet<string> = new Set(["rule", "fact", "knowledge", "lesson"]);
 
 export type ReminderInterval = "daily";
 export const VALID_REMINDER_INTERVALS: ReadonlySet<string> = new Set(["daily"]);
+
+export type TaskPriority = "high" | "normal" | "low";
+export const VALID_TASK_PRIORITIES: ReadonlySet<string> = new Set(["high", "normal", "low"]);
+
+export type TaskStatus = "todo" | "done";
+export type CheckinSlot = "morning" | "midday" | "evening";
+export const VALID_CHECKIN_SLOTS: ReadonlySet<string> = new Set(["morning", "midday", "evening"]);
 
 export interface ChatMessage {
   readonly id: number;
@@ -29,6 +36,38 @@ export interface ReminderRecord {
   readonly createdAt: string;
 }
 
+export interface TaskRecord {
+  readonly id: number;
+  readonly userId: number;
+  readonly title: string;
+  readonly dueDate: string | null;
+  readonly dueTime: string | null;
+  readonly priority: TaskPriority;
+  readonly status: TaskStatus;
+  readonly remindedAt: string | null;
+  readonly createdAt: string;
+}
+
+export interface ConsolidationRecord {
+  readonly id: number;
+  readonly userId: number;
+  readonly localDate: string;
+  readonly summary: string;
+  readonly createdAt: string;
+}
+
+export interface AddTaskOptions {
+  readonly dueDate?: string | null;
+  readonly dueTime?: string | null;
+  readonly priority?: TaskPriority;
+  readonly nowIso?: string;
+}
+
+export function validateCalendarDate(year: number, month: number, day: number): boolean {
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
 export interface Storage {
   claimUpdate(updateId: number, nowIso?: string): Promise<boolean>;
   pruneOldUpdates(beforeIso: string): Promise<number>;
@@ -37,8 +76,12 @@ export interface Storage {
   clearMessages(userId: number): Promise<number>;
   addMemory(userId: number, category: MemoryCategory, content: string, nowIso?: string): Promise<number>;
   listMemories(userId: number): Promise<MemoryRecord[]>;
+  searchMemories(userId: number, query: string, limit?: number): Promise<MemoryRecord[]>;
   deleteMemory(userId: number, memoryId: number): Promise<boolean>;
   clearMemories(userId: number): Promise<number>;
+  hasConsolidationForDate(userId: number, localDate: string): Promise<boolean>;
+  saveConsolidation(userId: number, localDate: string, summary: string, nowIso?: string): Promise<void>;
+  getLatestConsolidation(userId: number): Promise<ConsolidationRecord | null>;
   getSetting(userId: number, key: string): Promise<string | null>;
   setSetting(userId: number, key: string, value: string): Promise<void>;
   addReminder(
@@ -54,4 +97,12 @@ export interface Storage {
   deleteReminder(userId: number, reminderId: number): Promise<boolean>;
   hasDigestForDate(userId: number, localDate: string): Promise<boolean>;
   markDigestSent(userId: number, localDate: string, nowIso?: string): Promise<void>;
+  addTask(userId: number, title: string, opts?: AddTaskOptions): Promise<number>;
+  listTasks(userId: number, status?: TaskStatus, dueDate?: string): Promise<TaskRecord[]>;
+  completeTask(userId: number, taskId: number): Promise<boolean>;
+  deleteTask(userId: number, taskId: number): Promise<boolean>;
+  getDueTasks(userId: number, localDate: string, localHhmm: string): Promise<TaskRecord[]>;
+  markTaskReminded(userId: number, taskId: number, nowIso?: string): Promise<void>;
+  hasCheckinForSlot(userId: number, localDate: string, slot: CheckinSlot): Promise<boolean>;
+  markCheckinSent(userId: number, localDate: string, slot: CheckinSlot, nowIso?: string): Promise<void>;
 }

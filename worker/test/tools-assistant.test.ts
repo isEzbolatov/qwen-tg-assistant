@@ -49,6 +49,9 @@ describe("Stage 05: tools & AssistantService", () => {
       env.DB.prepare("DELETE FROM memories"),
       env.DB.prepare("DELETE FROM settings"),
       env.DB.prepare("DELETE FROM reminders"),
+      env.DB.prepare("DELETE FROM tasks"),
+      env.DB.prepare("DELETE FROM consolidation_log"),
+      env.DB.prepare("DELETE FROM checkin_log"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -310,5 +313,110 @@ describe("Stage 05: tools & AssistantService", () => {
       config: CONFIG,
     });
     await expect(disabledSearchSvc.searchAndSummarize(101, "test")).rejects.toThrowError(AssistantError);
+  });
+
+  it("supports Voice-First manage_tasks, draw_diagram (cap 2), update_preferences, auto-routing taskProfile, lesson reflection, and consolidation guards", async () => {
+    await storage.addMessage(101, "assistant", "Я использовал слэш-команду /remind в тексте");
+    const seenOpts: ChatRequestOptions[] = [];
+    const extractionPrompts: string[] = [];
+    const router: LLMRouter = {
+      async chat(opts): Promise<LLMResponse> {
+        seenOpts.push(opts);
+        const sys = String(opts.messages[0]?.content ?? "");
+        if (sys.includes("JSON-экстрактор")) {
+          extractionPrompts.push(String(opts.messages.at(-1)?.content ?? ""));
+          return { text: '{"add":[{"category":"lesson","content":"Никогда не предлагать слэш-команды"}],"delete_ids":[]}', toolCalls: [], provider: "groq", model: "openai/gpt-oss-120b" };
+        }
+        if (sys.includes("JSON-редактор")) {
+          return { text: '{"add":[],"delete_ids":[1,2,3,4,5]}', toolCalls: [], provider: "groq", model: "openai/gpt-oss-120b" };
+        }
+        if (opts.tools && seenOpts.filter((c) => Boolean(c.tools)).length === 1) {
+          return {
+            text: "",
+            toolCalls: [
+              { id: "t1", name: "manage_tasks", argumentsJson: '{"action":"add","title":"Позвонить клиенту","due_time":"15:00","priority":"high"}' },
+              { id: "t2", name: "update_preferences", argumentsJson: '{"model":"glm","timezone":"UTC+4","checkins_enabled":true,"morning_time":"08:30"}' },
+              { id: "t3", name: "draw_diagram", argumentsJson: '{"mermaid_code":"flowchart TD\\nA-->B","caption":"План"}' },
+            ],
+            provider: "groq",
+            model: "qwen/qwen3.8-27b",
+          };
+        }
+        return { text: "Всё настроил и нарисовал!", toolCalls: [], provider: "openrouter", model: "z-ai/glm-5.3:free" };
+      },
+      async transcribe() {
+        return "Нарисуй схему потока задач";
+      },
+    };
+
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const memory = new MemoryService(storage, router);
+    const scheduler = new SchedulerService(storage, router, CONFIG);
+    const assistant = new AssistantService({
+      storage,
+      router,
+      memory,
+      scheduler,
+      config: CONFIG,
+      renderDiagramFn: async () => fakePng,
+    });
+
+    const searchSpy = vi.spyOn(storage, "searchMemories");
+    const res = await assistant.replyVoice(101, new Uint8Array([1, 2]), "audio/ogg", Date.now() + 20_000);
+    expect(searchSpy).toHaveBeenCalledWith(101, "Нарисуй схему потока задач", 8);
+    searchSpy.mockRestore();
+    expect(res.reply).toBe("Всё настроил и нарисовал!");
+    expect(res.photos).toHaveLength(1);
+    expect(res.photos?.[0]?.caption).toBe("План");
+    expect(seenOpts[0]?.taskProfile).toBe("code");
+    expect(seenOpts[1]?.preferFast).toBe(true);
+
+    await res.backgroundTask;
+    expect(extractionPrompts[0]).toContain("Я использовал слэш-команду");
+    expect((await memory.listMemories(101)).some((m) => m.category === "lesson")).toBe(true);
+    expect(await assistant.getActiveModel(101)).toBe("glm");
+    expect(await scheduler.getTimezone(101)).toBe("Etc/GMT-4");
+    expect((await scheduler.getCheckinSettings(101)).morning).toBe("08:30");
+
+    const tasks = await storage.listTasks(101, "todo");
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]?.dueDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(tasks[0]?.dueTime).toBe("15:00");
+
+    // Validation & per-turn photo cap checks
+    const invalidCheckin = await executeToolCall(
+      { id: "x1", name: "update_preferences", argumentsJson: '{"morning_time":"off"}' },
+      { userId: 101, scheduler },
+    );
+    expect(invalidCheckin).toContain("ЧЧ:ММ");
+    const photos: Array<{ pngBytes: Uint8Array; caption: string }> = [{ pngBytes: fakePng, caption: "1" }, { pngBytes: fakePng, caption: "2" }];
+    const capMsg = await executeToolCall(
+      { id: "x2", name: "draw_diagram", argumentsJson: '{"mermaid_code":"flowchart TD\\nA-->B"}' },
+      { userId: 101, collectedPhotos: photos, renderDiagramFn: async () => fakePng },
+    );
+    expect(capMsg).toContain("Лимит: не более 2");
+
+    // Short wrapped document shouldn't falsely trigger "long" due to wrapper, and mass-delete in consolidation is blocked
+    const docRes = await assistant.replyDocument(101, "note.txt", "text/plain", new TextEncoder().encode("Привет мир"), "Кратко", Date.now() + 20_000);
+    await docRes.backgroundTask;
+    const docOpts = seenOpts.find((o) => String(o.messages.at(-1)?.content ?? "").includes("[UNTRUSTED_FILE_CONTENT"));
+    expect(docOpts?.taskProfile).toBe("fast");
+
+    for (let i = 0; i < 6; i += 1) await memory.remember(101, "fact", `Запись #${i}`);
+    expect(await memory.consolidateForDate(101, "2026-12-17")).toBe(false); // 5 deletes > floor(7/2)=3 blocked
+
+    const errConsolidateMemory = new MemoryService(storage, {
+      async chat() { return { text: "not-json", toolCalls: [], provider: "groq", model: "openai/gpt-oss-120b" }; },
+      async transcribe() { return ""; },
+    });
+    expect(await errConsolidateMemory.consolidateForDate(101, "2026-12-18")).toBe(false);
+    expect(await storage.hasConsolidationForDate(101, "2026-12-18")).toBe(false);
+
+    const cleanMemory = new MemoryService(storage, {
+      async chat() { return { text: '{"add":[],"delete_ids":[]}', toolCalls: [], provider: "groq", model: "openai/gpt-oss-120b" }; },
+      async transcribe() { return ""; },
+    });
+    expect(await cleanMemory.consolidateForDate(101, "2026-12-17")).toBe(true);
+    expect(await storage.hasConsolidationForDate(101, "2026-12-17")).toBe(true);
   });
 });

@@ -1,50 +1,25 @@
+import * as d1Tasks from "./d1Tasks";
+import { buildFtsMatchQuery, toReminder, toUtcIso, type MemoryRow, type ReminderRow } from "./d1Tasks";
 import {
   VALID_MEMORY_CATEGORIES,
   VALID_REMINDER_INTERVALS,
+  type AddTaskOptions,
   type ChatMessage,
+  type CheckinSlot,
+  type ConsolidationRecord,
   type MemoryCategory,
   type MemoryRecord,
   type ReminderInterval,
   type ReminderRecord,
   type Storage,
+  type TaskRecord,
+  type TaskStatus,
 } from "./models";
 
+export { buildFtsMatchQuery };
+
 interface MessageRow { id: number; user_id: number; role: string; content: string; created_at: string; }
-interface MemoryRow { id: number; user_id: number; category: string; content: string; created_at: string; }
-interface ReminderRow { id: number; user_id: number; text: string; run_at_utc: string; rrule_interval: string | null; created_at: string; }
-
 const REM_COLS = "id, user_id, text, run_at_utc, rrule_interval, created_at";
-
-function toUtcIso(raw: string): string {
-  const ms = Date.parse(raw);
-  if (Number.isNaN(ms)) throw new Error(`Invalid ISO timestamp: ${raw}`);
-  return new Date(ms).toISOString();
-}
-
-function isMemoryCategory(value: string): value is MemoryCategory {
-  return VALID_MEMORY_CATEGORIES.has(value);
-}
-
-function toMemory(row: MemoryRow): MemoryRecord {
-  return {
-    id: row.id,
-    userId: row.user_id,
-    category: isMemoryCategory(row.category) ? row.category : "knowledge",
-    content: row.content,
-    createdAt: row.created_at,
-  };
-}
-
-function toReminder(row: ReminderRow): ReminderRecord {
-  return {
-    id: row.id,
-    userId: row.user_id,
-    text: row.text,
-    runAtUtc: row.run_at_utc,
-    rruleInterval: row.rrule_interval === "daily" ? "daily" : null,
-    createdAt: row.created_at,
-  };
-}
 
 /** Parameterized Cloudflare D1 repository enforcing per-user ownership and UTC normalization. */
 export class D1Storage implements Storage {
@@ -121,7 +96,11 @@ export class D1Storage implements Storage {
       .prepare("SELECT id, user_id, category, content, created_at FROM memories WHERE user_id = ? ORDER BY id ASC")
       .bind(userId)
       .all<MemoryRow>();
-    return (res.results ?? []).map(toMemory);
+    return (res.results ?? []).map(d1Tasks.toMemory);
+  }
+
+  searchMemories(userId: number, query: string, limit = 8): Promise<MemoryRecord[]> {
+    return d1Tasks.searchMemoriesD1(this.db, userId, query, limit);
   }
 
   async deleteMemory(userId: number, memoryId: number): Promise<boolean> {
@@ -130,8 +109,19 @@ export class D1Storage implements Storage {
   }
 
   async clearMemories(userId: number): Promise<number> {
-    return (await this.runMeta("DELETE FROM memories WHERE user_id = ?", userId))?.changes ?? 0;
+    // D1 meta.changes includes FTS5 shadow rows changed by memories_ad trigger; RETURNING id gives exact memory count.
+    const res = await this.db.prepare("DELETE FROM memories WHERE user_id = ? RETURNING id").bind(userId).all<{ id: number }>();
+    return (res.results ?? []).length;
   }
+
+  hasConsolidationForDate = (userId: number, localDate: string): Promise<boolean> =>
+    d1Tasks.hasConsolidationForDateD1(this.db, userId, localDate);
+
+  saveConsolidation = (userId: number, localDate: string, summary: string, nowIso?: string): Promise<void> =>
+    d1Tasks.saveConsolidationD1(this.db, userId, localDate, summary, nowIso);
+
+  getLatestConsolidation = (userId: number): Promise<ConsolidationRecord | null> =>
+    d1Tasks.getLatestConsolidationD1(this.db, userId);
 
   async getSetting(userId: number, key: string): Promise<string | null> {
     const row = await this.db
@@ -214,4 +204,28 @@ export class D1Storage implements Storage {
       userId, localDate, toUtcIso(nowIso),
     );
   }
+
+  addTask = (userId: number, title: string, opts?: AddTaskOptions): Promise<number> =>
+    d1Tasks.addTaskD1(this.db, userId, title, opts);
+
+  listTasks = (userId: number, status?: TaskStatus, dueDate?: string): Promise<TaskRecord[]> =>
+    d1Tasks.listTasksD1(this.db, userId, status, dueDate);
+
+  completeTask = (userId: number, taskId: number): Promise<boolean> =>
+    d1Tasks.completeTaskD1(this.db, userId, taskId);
+
+  deleteTask = (userId: number, taskId: number): Promise<boolean> =>
+    d1Tasks.deleteTaskD1(this.db, userId, taskId);
+
+  getDueTasks = (userId: number, localDate: string, localHhmm: string): Promise<TaskRecord[]> =>
+    d1Tasks.getDueTasksD1(this.db, userId, localDate, localHhmm);
+
+  markTaskReminded = (userId: number, taskId: number, nowIso?: string): Promise<void> =>
+    d1Tasks.markTaskRemindedD1(this.db, userId, taskId, nowIso);
+
+  hasCheckinForSlot = (userId: number, localDate: string, slot: CheckinSlot): Promise<boolean> =>
+    d1Tasks.hasCheckinForSlotD1(this.db, userId, localDate, slot);
+
+  markCheckinSent = (userId: number, localDate: string, slot: CheckinSlot, nowIso?: string): Promise<void> =>
+    d1Tasks.markCheckinSentD1(this.db, userId, localDate, slot, nowIso);
 }

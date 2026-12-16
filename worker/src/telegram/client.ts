@@ -17,6 +17,7 @@ export class TelegramClientError extends Error {
 
 export interface TelegramSender {
   sendMessageSafe(chatId: number, text: string): Promise<void>;
+  sendPhoto(chatId: number, pngBytes: Uint8Array, caption?: string): Promise<void>;
   sendChatAction(chatId: number, action?: "typing"): Promise<void>;
 }
 
@@ -35,7 +36,7 @@ function isSafeFilePath(filePath: string): boolean {
   return Boolean(filePath) && !filePath.includes("..") && !/[\\?#%\x00-\x1f]/.test(filePath);
 }
 
-/** Thin Telegram Bot HTTP client with chunking, Markdown fallback, streaming size guard, and token masking. */
+/** Thin Telegram Bot HTTP client with chunking, photo upload, Markdown fallback, and token masking. */
 export class TelegramClient implements TelegramSender {
   constructor(
     private readonly botToken: string,
@@ -47,13 +48,14 @@ export class TelegramClient implements TelegramSender {
     console.error(JSON.stringify({ event, ...extra, detail: maskBotToken(raw).slice(0, 160) }));
   }
 
-  private async postMethod(method: string, body: Record<string, unknown>, timeoutMs: number): Promise<Response> {
+  private async postMethod(method: string, body: Record<string, unknown> | FormData, timeoutMs: number): Promise<Response> {
     const doFetch = this.fetchFn;
+    const isForm = body instanceof FormData;
     try {
       return await doFetch(`https://api.telegram.org/bot${this.botToken}/${method}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        headers: isForm ? undefined : { "Content-Type": "application/json" },
+        body: isForm ? body : JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
@@ -62,11 +64,7 @@ export class TelegramClient implements TelegramSender {
     }
   }
 
-  private async sendChunk(chatId: number, chunk: string, useMarkdown: boolean): Promise<boolean> {
-    const payload: Record<string, unknown> = { chat_id: chatId, text: chunk };
-    if (useMarkdown) payload.parse_mode = "Markdown";
-
-    const resp = await this.postMethod("sendMessage", payload, 8_000);
+  private async handlePostResponse(method: string, resp: Response, useMarkdown: boolean): Promise<boolean> {
     if (resp.status === 200) {
       await resp.body?.cancel().catch(() => {});
       return true;
@@ -74,12 +72,27 @@ export class TelegramClient implements TelegramSender {
     if (useMarkdown && resp.status === 400) {
       const errBody = await resp.text().catch(() => "");
       if (errBody.toLowerCase().includes("parse")) return false;
-      console.error(JSON.stringify({ event: "telegram_api_error", method: "sendMessage", status: 400 }));
-      throw new TelegramClientError("Telegram sendMessage rejected (400)");
+      console.error(JSON.stringify({ event: "telegram_api_error", method, status: 400 }));
+      throw new TelegramClientError(`Telegram ${method} rejected (400)`);
     }
     await resp.body?.cancel().catch(() => {});
-    console.error(JSON.stringify({ event: "telegram_api_error", method: "sendMessage", status: resp.status }));
-    throw new TelegramClientError(`Telegram sendMessage failed (${resp.status})`);
+    console.error(JSON.stringify({ event: "telegram_api_error", method, status: resp.status }));
+    throw new TelegramClientError(`Telegram ${method} failed (${resp.status})`);
+  }
+
+  private async sendChunk(chatId: number, chunk: string, useMarkdown: boolean): Promise<boolean> {
+    const payload: Record<string, unknown> = { chat_id: chatId, text: chunk };
+    if (useMarkdown) payload.parse_mode = "Markdown";
+    return this.handlePostResponse("sendMessage", await this.postMethod("sendMessage", payload, 8_000), useMarkdown);
+  }
+
+  private async postPhoto(chatId: number, pngBytes: Uint8Array, caption: string, useMarkdown: boolean): Promise<boolean> {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("photo", new Blob([new Uint8Array(pngBytes)], { type: "image/png" }), "diagram.png");
+    if (caption) form.append("caption", caption);
+    if (useMarkdown && caption) form.append("parse_mode", "Markdown");
+    return this.handlePostResponse("sendPhoto", await this.postMethod("sendPhoto", form, 10_000), useMarkdown);
   }
 
   async sendMessageSafe(chatId: number, text: string): Promise<void> {
@@ -88,6 +101,12 @@ export class TelegramClient implements TelegramSender {
       const sent = await this.sendChunk(chatId, chunk, true);
       if (!sent) await this.sendChunk(chatId, chunk, false);
     }
+  }
+
+  async sendPhoto(chatId: number, pngBytes: Uint8Array, caption = ""): Promise<void> {
+    const boundedCaption = caption.trim().slice(0, 1000);
+    const sent = await this.postPhoto(chatId, pngBytes, boundedCaption, true);
+    if (!sent) await this.postPhoto(chatId, pngBytes, boundedCaption, false);
   }
 
   async sendChatAction(chatId: number, action: "typing" = "typing"): Promise<void> {

@@ -1,9 +1,9 @@
 import { MODEL_ALIASES } from "../llm/providers";
-import { AssistantError } from "../services/assistant";
 import type { MemoryCategory } from "../storage/models";
 import { parsePositiveIntId, toSafeUserError } from "./formatting";
 import {
   handleSchedulerCommand,
+  runAssistantCommand,
   type CommandDeps,
   type CommandResult,
   type ParsedCommand,
@@ -15,6 +15,8 @@ const COMMAND_RE = /^\/([a-z0-9_]+)(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i;
 const MEMORY_PREFIXES: ReadonlyArray<readonly [string, MemoryCategory]> = [
   ["rule:", "rule"],
   ["правило:", "rule"],
+  ["lesson:", "lesson"],
+  ["урок:", "lesson"],
   ["knowledge:", "knowledge"],
   ["знание:", "knowledge"],
   ["fact:", "fact"],
@@ -22,26 +24,22 @@ const MEMORY_PREFIXES: ReadonlyArray<readonly [string, MemoryCategory]> = [
 ];
 const CATEGORY_LABELS: Readonly<Record<MemoryCategory, string>> = {
   rule: "правило",
+  lesson: "урок",
   fact: "факт",
   knowledge: "знание",
 };
 
 const HELP_TEXT =
-  "*Доступные команды:*\n" +
-  "/think `<вопрос>` — глубокий пошаговый разбор сложной задачи\n" +
-  "/remember `<текст>` — запомнить факт (`rule: ...`, `knowledge: ...`)\n" +
-  "/memory — показать долговременную память\n" +
-  "/forget `<id | all>` — удалить запись памяти или очистить всю\n" +
-  "/reset — очистить историю диалога (память сохраняется)\n" +
-  "/model `[алиас | default]` — посмотреть или сменить модель\n" +
-  "/search `<запрос>` — поиск в интернете со сводкой\n" +
-  "/remind `<когда> | <текст>` — напоминание (`15m`, `18:30`, `daily 09:00`)\n" +
-  "/reminders — список активных напоминаний\n" +
-  "/delremind `<id>` — удалить напоминание\n" +
-  "/tz `[пояс]` — часовой пояс (`Europe/Moscow`, `UTC+3`)\n" +
-  "/digest `[HH:MM | on | off]` — утренний дайджест\n\n" +
-  "Можно писать обычным языком: просить запомнить/забыть факты, разбирать ссылки, " +
-  "присылать голосовые (до 10 МБ), фото (до 5 МБ), PDF (до 4 МБ) и текстовые файлы (до 256 КБ).";
+  "Просто пиши или наговаривай голосом — я сам выберу нейросеть, найду инфу, запомню правки, " +
+  "поставлю задачи/напоминания, нарисую PNG-схему, разберу любые файлы/кружочки и сам напишу в 09:00, 14:00 и 21:00.\n\n" +
+  "*Доступные команды:* (опциональные ярлыки)\n" +
+  "/plan `[фокус]` — красивый план дня по задачам\n" +
+  "/tasks `[текст]` и /done `<id>` — список, добавление и завершение задач\n" +
+  "/diagram `<тема>` — нарисовать PNG-схему (Mermaid без лиц)\n" +
+  "/lessons и /memory — выученные уроки, ревизии и память\n" +
+  "/remember `<текст>` (`rule:`, `lesson:`, `knowledge:`), /forget `<id | all>`\n" +
+  "/checkins `[on | off | 09:00 14:00 21:00]`, /remind, /reminders, /delremind, /tz, /digest\n" +
+  "/think `<вопрос>`, /search `<запрос>`, /model `[алиас | default]`, /reset";
 
 export function parseCommand(rawText: string): ParsedCommand | null {
   const match = COMMAND_RE.exec(rawText.trim());
@@ -53,9 +51,7 @@ function parseRememberArgs(raw: string): { category: MemoryCategory; content: st
   const cleaned = raw.trim();
   const lowered = cleaned.toLowerCase();
   for (const [prefix, category] of MEMORY_PREFIXES) {
-    if (lowered.startsWith(prefix)) {
-      return { category, content: cleaned.slice(prefix.length).trim() };
-    }
+    if (lowered.startsWith(prefix)) return { category, content: cleaned.slice(prefix.length).trim() };
   }
   return { category: "fact", content: cleaned };
 }
@@ -74,10 +70,10 @@ export async function dispatchCommand(
   if (cmd.name === "start") {
     await deps.telegram.sendMessageSafe(
       chatId,
-      "Привет! Я твой умный личный ИИ-помощник на Cloudflare Workers.\n" +
-        "Отвечаю кратко на бытовые вопросы и глубоко на сложные задачи, умею искать в сети, " +
-        "читать ссылки, PDF/текстовые файлы, фото и голосовые, помнить факты и ставить напоминания.\n\n" +
-        "Сложный разбор: /think <вопрос>\nВсе команды: /help",
+      "Привет! Я твой голосовой и текстовый ИИ-помощник.\n" +
+        "Команды помнить не обязательно — просто скажи голосом или напиши, что сделать: " +
+        "спланировать день, добавить задачу, поставить напоминание, нарисовать схему, разобрать файл (Word/Excel/PDF/код) или кружочек.\n\n" +
+        "Список опциональных ярлыков: /help",
     );
     return { handled: true };
   }
@@ -92,24 +88,20 @@ export async function dispatchCommand(
       await deps.telegram.sendMessageSafe(chatId, "Использование: `/think <сложный вопрос или задача>`.");
       return { handled: true };
     }
-    await deps.telegram.sendChatAction(chatId, "typing");
-    try {
-      const res = await deps.assistant.replyThink(userId, cmd.args, deadlineMs);
-      await deps.telegram.sendMessageSafe(chatId, res.reply);
-      return res.backgroundTask ? { handled: true, backgroundTask: res.backgroundTask } : { handled: true };
-    } catch (err) {
-      const msg = err instanceof AssistantError ? err.message : "Не удалось выполнить глубокий разбор.";
-      await deps.telegram.sendMessageSafe(chatId, msg);
+    return runAssistantCommand(chatId, deps, () => deps.assistant.replyThink(userId, cmd.args, deadlineMs), "Не удалось выполнить глубокий разбор.");
+  }
+
+  if (cmd.name === "diagram") {
+    if (!cmd.args) {
+      await deps.telegram.sendMessageSafe(chatId, "Опиши тему схемы после `/diagram` или просто попроси об этом голосом.");
       return { handled: true };
     }
+    return runAssistantCommand(chatId, deps, () => deps.assistant.createDiagram(userId, cmd.args, deadlineMs), "Не удалось нарисовать схему.");
   }
 
   if (cmd.name === "remember") {
     if (!cmd.args) {
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        "Укажи, что запомнить: `/remember Я живу в Москве` или `/remember rule: Отвечай кратко`.",
-      );
+      await deps.telegram.sendMessageSafe(chatId, "Укажи текст после `/remember` или просто скажи: «запомни...».");
       return { handled: true };
     }
     const { category, content } = parseRememberArgs(cmd.args);
@@ -126,19 +118,28 @@ export async function dispatchCommand(
     return { handled: true };
   }
 
+  if (cmd.name === "lessons") {
+    const [items, latest] = await Promise.all([deps.memory.listMemories(userId), deps.memory.getLatestConsolidation(userId)]);
+    const lessons = items.filter((m) => m.category === "lesson");
+    if (lessons.length === 0 && !latest) {
+      await deps.telegram.sendMessageSafe(chatId, "Уроков самообучения пока нет — я буду сам фиксировать их из твоих правок.");
+      return { handled: true };
+    }
+    const lines = ["*Выученные уроки самообучения:*"];
+    for (const l of lessons) lines.push(`\`#${l.id}\` ${l.content}`);
+    if (latest) lines.push(`\nПоследняя ночная ревизия (${latest.localDate}): ${latest.summary}`);
+    await deps.telegram.sendMessageSafe(chatId, lines.join("\n"));
+    return { handled: true };
+  }
+
   if (cmd.name === "memory") {
     const items = await deps.memory.listMemories(userId);
     if (items.length === 0) {
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        "Долговременная память пока пуста. Добавь факт командой `/remember ...`.",
-      );
+      await deps.telegram.sendMessageSafe(chatId, "Долговременная память пока пуста.");
       return { handled: true };
     }
     const lines = ["*Долговременная память:*"];
-    for (const item of items) {
-      lines.push(`\`#${item.id}\` [${CATEGORY_LABELS[item.category]}] ${item.content}`);
-    }
+    for (const item of items) lines.push(`\`#${item.id}\` [${CATEGORY_LABELS[item.category]}] ${item.content}`);
     await deps.telegram.sendMessageSafe(chatId, lines.join("\n"));
     return { handled: true };
   }
@@ -159,19 +160,13 @@ export async function dispatchCommand(
       return { handled: true };
     }
     const deleted = await deps.memory.forget(userId, memId);
-    await deps.telegram.sendMessageSafe(
-      chatId,
-      deleted ? `Запись \`#${memId}\` удалена.` : `Запись \`#${memId}\` не найдена.`,
-    );
+    await deps.telegram.sendMessageSafe(chatId, deleted ? `Запись \`#${memId}\` удалена.` : `Запись \`#${memId}\` не найдена.`);
     return { handled: true };
   }
 
   if (cmd.name === "reset") {
     const deleted = await deps.assistant.resetDialog(userId);
-    await deps.telegram.sendMessageSafe(
-      chatId,
-      `История диалога очищена (удалено сообщений: ${deleted}). Память сохранена.`,
-    );
+    await deps.telegram.sendMessageSafe(chatId, `История диалога очищена (удалено сообщений: ${deleted}). Память сохранена.`);
     return { handled: true };
   }
 
@@ -179,10 +174,7 @@ export async function dispatchCommand(
     const aliases = MODEL_ALIASES.map((a) => `\`${a}\``).join(", ");
     if (!cmd.args) {
       const current = await deps.assistant.getActiveModel(userId);
-      await deps.telegram.sendMessageSafe(
-        chatId,
-        `Текущая модель: \`${current}\`\nДоступные алиасы: ${aliases}\nСменить: \`/model ultra\` или \`/model default\`.`,
-      );
+      await deps.telegram.sendMessageSafe(chatId, `Текущая модель: \`${current}\`\nДоступные алиасы: ${aliases}`);
       return { handled: true };
     }
     try {

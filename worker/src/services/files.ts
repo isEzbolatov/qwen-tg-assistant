@@ -10,16 +10,32 @@ const DEFAULT_PDF_TIMEOUT_MS = 15_000;
 
 const SUPPORTED_TEXT_EXTS = new Set([
   ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".xml", ".ts", ".tsx",
-  ".js", ".jsx", ".py", ".html", ".css", ".sql", ".log", ".env.example",
+  ".js", ".jsx", ".py", ".html", ".htm", ".css", ".sql", ".log", ".env.example",
+  ".ini", ".toml", ".sh", ".go", ".java", ".cs", ".cpp", ".c", ".rb", ".php", ".vue", ".svelte",
 ]);
 const DISALLOWED_BINARY_EXTS = new Set([
-  ".exe", ".zip", ".doc", ".docx", ".xls", ".xlsx", ".bin", ".tar", ".gz",
+  ".exe", ".zip", ".doc", ".bin", ".tar", ".gz",
   ".7z", ".rar", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp3", ".mp4", ".ogg",
 ]);
-const SUPPORTED_TEXT_MIMES = new Set(["application/json", "application/xml"]);
+const SUPPORTED_TEXT_MIMES = new Set(["application/json", "application/xml", "text/html"]);
+const TO_MARKDOWN_MIME_BY_EXT = new Map<string, string>([
+  [".pdf", "application/pdf"],
+  [".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+  [".odt", "application/vnd.oasis.opendocument.text"],
+  [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+  [".xlsm", "application/vnd.ms-excel.sheet.macroenabled.12"],
+  [".xlsb", "application/vnd.ms-excel.sheet.binary.macroenabled.12"],
+  [".xls", "application/vnd.ms-excel"],
+  [".et", "application/vnd.ms-excel"],
+  [".ods", "application/vnd.oasis.opendocument.spreadsheet"],
+  [".numbers", "application/vnd.apple.numbers"],
+  [".svg", "image/svg+xml"],
+  [".bmp", "image/bmp"],
+]);
+const TO_MARKDOWN_MIMES = new Set(TO_MARKDOWN_MIME_BY_EXT.values());
 const UNSUPPORTED_FORMAT_MSG =
-  "Формат файла не поддерживается. Я умею читать PDF (до 4 МБ) и текстовые или кодовые файлы " +
-  "(.txt, .md, .csv, .json, .yaml, .xml, .ts, .js, .py, .html, .css, .sql, .log, .env.example) до 256 КБ.";
+  "Формат файла не поддерживается. Читаю PDF, Word (.docx/.odt), Excel (.xlsx/.xls/.ods), " +
+  "текст/код (.txt, .md, .csv, .html, .xml, .json, .ts, .py, .go и др.) и медиа (голос, кружочки, фото).";
 
 export class DocumentParseError extends Error {
   constructor(message: string) {
@@ -48,21 +64,15 @@ function getFileExtension(baseLower: string): string {
   return dot > 0 ? baseLower.slice(dot) : "";
 }
 
-function isSupportedTextFile(baseLower: string, mimeLower: string): boolean {
-  const ext = getFileExtension(baseLower);
+function isBlockedSecretOrBinary(baseLower: string, ext: string): boolean {
   if (
     baseLower === ".env" ||
     ext === ".env" ||
     (baseLower.includes(".env.") && !baseLower.endsWith(".env.example"))
   ) {
-    return false;
+    return true;
   }
-  if (DISALLOWED_BINARY_EXTS.has(ext)) return false;
-  return (
-    SUPPORTED_TEXT_EXTS.has(ext) ||
-    mimeLower.startsWith("text/") ||
-    SUPPORTED_TEXT_MIMES.has(mimeLower)
-  );
+  return DISALLOWED_BINARY_EXTS.has(ext);
 }
 
 function wrapUntrustedFile(safeName: string, rawText: string): string {
@@ -90,7 +100,7 @@ async function runToMarkdownWithTimeout(
       ai.toMarkdown([file]),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(new DocumentParseError("Разбор PDF занял слишком много времени. Попробуй файл поменьше."));
+          reject(new DocumentParseError("Разбор документа занял слишком много времени. Попробуй файл поменьше."));
         }, Math.max(100, timeoutMs));
       }),
     ]);
@@ -99,38 +109,40 @@ async function runToMarkdownWithTimeout(
   }
 }
 
-async function extractPdfText(
+async function extractViaToMarkdown(
   ai: ToMarkdownRunner | undefined,
   safeName: string,
+  ext: string,
+  targetMime: string,
   bytes: Uint8Array,
   timeoutMs: number,
 ): Promise<string> {
   if (bytes.byteLength === 0) throw new DocumentParseError("Файл пустой.");
   if (bytes.byteLength > MAX_PDF_BYTES) {
-    throw new DocumentParseError("PDF слишком большой (максимум 4 МБ).");
+    throw new DocumentParseError("Документ слишком большой (максимум 4 МБ).");
   }
   if (!ai) {
-    throw new DocumentParseError("Разбор PDF сейчас недоступен: сервис Workers AI не подключён.");
+    throw new DocumentParseError("Разбор документов сейчас недоступен: сервис Workers AI не подключён.");
   }
 
   let results: ConversionResponse[];
   try {
-    const pdfName = safeName.toLowerCase().endsWith(".pdf") ? safeName : `${safeName}.pdf`;
-    const blob = new Blob([new Uint8Array(bytes)], { type: "application/pdf" });
-    results = await runToMarkdownWithTimeout(ai, { name: pdfName, blob }, timeoutMs);
+    const fileName = ext && safeName.toLowerCase().endsWith(ext) ? safeName : `${safeName}${ext || ".pdf"}`;
+    const blob = new Blob([new Uint8Array(bytes)], { type: targetMime });
+    results = await runToMarkdownWithTimeout(ai, { name: fileName, blob }, timeoutMs);
   } catch (err) {
     if (err instanceof DocumentParseError) throw err;
-    throw new DocumentParseError("Не удалось извлечь текст из PDF. Попробуй другой файл или текстовый формат.");
+    throw new DocumentParseError("Не удалось извлечь текст из документа. Попробуй другой файл или текстовый формат.");
   }
 
   const first = results[0];
   if (!first || first.format === "error") {
-    throw new DocumentParseError("Не удалось разобрать PDF-файл. Возможно, он повреждён или защищён паролем.");
+    throw new DocumentParseError("Не удалось разобрать документ. Возможно, он повреждён или защищён паролем.");
   }
   return wrapUntrustedFile(safeName, first.data);
 }
 
-/** Validates file size/type and extracts sanitized untrusted text from PDF or UTF-8 text/code files. */
+/** Validates file size/type and extracts sanitized untrusted text via Workers AI or UTF-8 parser. */
 export async function extractDocumentText(
   ai: ToMarkdownRunner | undefined,
   filename: string,
@@ -140,14 +152,22 @@ export async function extractDocumentText(
 ): Promise<string> {
   const safeName = sanitizeFilename(filename || "");
   const baseLower = (filename || "").trim().split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  const ext = getFileExtension(baseLower);
   const mimeLower = (mimeType || "").split(";")[0]?.trim().toLowerCase() ?? "";
 
-  if (baseLower.endsWith(".pdf") || mimeLower === "application/pdf") {
-    return extractPdfText(ai, safeName, bytes, timeoutMs);
-  }
-  if (!isSupportedTextFile(baseLower, mimeLower)) {
+  if (isBlockedSecretOrBinary(baseLower, ext)) {
     throw new DocumentParseError(UNSUPPORTED_FORMAT_MSG);
   }
+
+  const markdownMime =
+    TO_MARKDOWN_MIME_BY_EXT.get(ext) ??
+    (!SUPPORTED_TEXT_EXTS.has(ext) && TO_MARKDOWN_MIMES.has(mimeLower) ? mimeLower : undefined);
+  if (markdownMime) {
+    return extractViaToMarkdown(ai, safeName, ext, markdownMime, bytes, timeoutMs);
+  }
+
+  const isText = SUPPORTED_TEXT_EXTS.has(ext) || mimeLower.startsWith("text/") || SUPPORTED_TEXT_MIMES.has(mimeLower);
+  if (!isText) throw new DocumentParseError(UNSUPPORTED_FORMAT_MSG);
   if (bytes.byteLength === 0) throw new DocumentParseError("Файл пустой.");
   if (bytes.byteLength > MAX_TEXT_FILE_BYTES) {
     throw new DocumentParseError("Текстовый файл слишком большой (максимум 256 КБ).");
@@ -160,6 +180,5 @@ export async function extractDocumentText(
     }
   }
 
-  const decoded = new TextDecoder().decode(bytes);
-  return wrapUntrustedFile(safeName, decoded);
+  return wrapUntrustedFile(safeName, new TextDecoder().decode(bytes));
 }

@@ -2,10 +2,11 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { loadAppConfig, type RuntimeEnv } from "../src/config/env";
 import { estimateMessageTokens, fitMessagesToBudget, VISION_IMAGE_TOKENS } from "../src/llm/budget";
-import { buildSystemPrompt, extractJsonObject, stripThinking } from "../src/llm/prompts";
+import { buildSystemPrompt, extractJsonObject, MAX_MEMORY_BLOCK_CHARS, stripThinking } from "../src/llm/prompts";
 import { resolveRoute } from "../src/llm/providers";
 import { LLMConfigurationError, type ChatMessagePayload, type ToolDefinition } from "../src/llm/types";
-import type { MemoryRecord } from "../src/storage/models";
+import { buildToolsSchema } from "../src/services/tools";
+import type { MemoryRecord, TaskRecord } from "../src/storage/models";
 
 function makeConfig(overrides: Partial<RuntimeEnv> = {}) {
   return loadAppConfig({
@@ -83,7 +84,49 @@ describe("Stage 02a: providers, prompts, and token budget", () => {
     expect(sys).toContain("[#1]");
     expect(sys).toContain("[UNTRUSTED_*]");
     const memSection = sys.slice(sys.indexOf("## Правила"));
-    expect(memSection.length).toBeLessThanOrEqual(4000);
+    expect(memSection.length).toBeLessThanOrEqual(MAX_MEMORY_BLOCK_CHARS);
+  });
+
+  it("fits Voice-First system prompt + retrieved memories + tasks + 8 tools <= 2300 chars within Groq 5200 budget", () => {
+    const tools = buildToolsSchema({ hasSearch: true, hasScheduler: true, hasMemory: true });
+    expect(tools).toHaveLength(8);
+    expect(JSON.stringify(tools).length).toBeLessThanOrEqual(2300);
+
+    const memories: MemoryRecord[] = [
+      { id: 1, userId: 1, category: "rule", content: "Отвечай кратко", createdAt: "t" },
+      { id: 2, userId: 1, category: "lesson", content: "Всегда добавляй итог списком", createdAt: "t" },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        id: i + 10,
+        userId: 1,
+        category: "fact" as const,
+        content: `Факт #${i + 10}: ` + "а".repeat(200),
+        createdAt: "t",
+      })),
+    ];
+    const retrieved: MemoryRecord[] = [
+      { id: 99, userId: 1, category: "knowledge", content: "D1 FTS5 релевантное знание", createdAt: "t" },
+    ];
+    const tasks: TaskRecord[] = [
+      { id: 5, userId: 1, title: "Созвон с командой", dueDate: "2026-12-17", dueTime: "11:00", priority: "high", status: "todo", remindedAt: null, createdAt: "t" },
+    ];
+
+    const sys = buildSystemPrompt(memories, "Europe/Moscow", "2026-12-17T10:00+03:00", retrieved, tasks);
+    expect(sys).toContain("[#99]");
+    expect(sys).toContain("[#2]");
+    expect(sys.indexOf("## Активные задачи")).toBeLessThan(sys.indexOf("## Правила"));
+    expect(sys.slice(sys.indexOf("## Правила")).length).toBeLessThanOrEqual(MAX_MEMORY_BLOCK_CHARS);
+
+    const fitted = fitMessagesToBudget(
+      [{ role: "system", content: sys }, { role: "user", content: "я".repeat(1000) }],
+      5200,
+      tools,
+    );
+    expect(fitted.fits).toBe(true);
+    const totalTokens =
+      estimateMessageTokens(fitted.messages[0]!) +
+      estimateMessageTokens(fitted.messages[1]!) +
+      Math.ceil(JSON.stringify(tools).length / 2.2);
+    expect(totalTokens).toBeLessThan(3800);
   });
 
   it("trims old history in complete tool groups, protects tail, subtracts tools, and bounds vision tokens", () => {

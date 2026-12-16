@@ -1,58 +1,46 @@
 # Qwen Telegram Assistant
 
-Личный ИИ-помощник в Telegram для круглосуточной работы **полностью бесплатно и без привязки банковской карты**. Основной продовый контур перенесён в `worker/` на **Cloudflare Workers Free + D1 + Workers AI + Cron Trigger (`*/5 * * * *`)**, а прежняя Python-версия в `bot/` сохранена для локального запуска.
+Личный ИИ-помощник в Telegram для круглосуточной работы **полностью бесплатно и без привязки банковской карты**. Основной продовый контур работает в `worker/` на **Cloudflare Workers Free + D1 (FTS5) + Workers AI + Cron Trigger (`*/5 * * * *`)**, а прежняя Python-версия в `bot/` сохранена как локальный резерв.
 
 ## Возможности (Cloudflare Workers Free)
-- **Умные бесплатные модели с авто-фолбэком (`smart`):** `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) → `openai/gpt-oss-120b` (Groq → Workers AI) → `qwen/qwen3.8-27b` (Groq → Workers AI) → `gemini-flash-latest` → `openrouter/free`, плюс адаптивный бюджет контекста (`<= 5200` входных токенов для Groq `8000 TPM`).
-- **Инструменты в ходе диалога:** автономный цикл поиска в сети (`Tavily` опционально → DuckDuckGo `HTMLRewriter` → Wikipedia API), чтение полных веб-страниц по URL (`read_webpage` с SSRF-защитой), создание напоминаний и управление памятью (`save_memory` / `delete_memory`).
-- **Мультимодальность и документы:** голос (`Groq Whisper` → `@cf/openai/whisper-large-v3-turbo`), фото (изолированная vision-цепь), PDF до `4 MiB` (`env.AI.toMarkdown()`) и текстовые/кодовые файлы до `256 КБ`.
-- **Долгая память и расписание:** ручные команды + фоновое обучение `AUTO_LEARN`, одноразовые и `daily` напоминания, утренний дайджест в часовом поясе пользователя через Cron Trigger.
+- **Voice-First UX:** всё управление работает обычной речью и голосом без запоминания слэш-команд (*«добавь задачу...»*, *«нарисуй схему...»*, *«переключи на glm»*, *«пиши мне в 10, 15 и 22»*).
+- **Быстрый 0-мс авто-роутер (`smart` / `auto` по умолчанию) + `GLM 5.3 :free`:**
+  - `fast` (чат, голос, задачи) → `groq:openai/gpt-oss-120b` → Cloudflare Workers AI → `z-ai/glm-5.3:free`
+  - `code` (код, баги, схемы) → `groq:qwen/qwen3.8-27b` → `gpt-oss-120b` → `z-ai/glm-5.3:free`
+  - `deep` (анализ, стратегия, `/think`) → `openrouter:nvidia/nemotron-3-ultra-550b-a55b:free` → `z-ai/glm-5.3:free`
+  - `long` (большие тексты/файлы) → `gemini-flash-latest` → `z-ai/glm-5.3:free` → резервный Groq
+- **Самообучение Уровня 2:** выделение поведенческих уроков (`lesson`) из правок с опорой на предыдущий ответ, полнотекстовый поиск под контекст в **D1 FTS5 (`memories_fts`)** и суточная ночная консолидация дублей (`consolidation_log`).
+- **Все форматы файлов и медиа:** `.pdf`, `.docx`, `.odt`, `.xlsx`/`.xls`/`.ods`/`.numbers`/`.svg`/`.bmp` до `4 MiB` (`env.AI.toMarkdown()`), быстрый локальный UTF-8 парсер для `.csv`, `.html`, `.xml`, `.json`, `.ts`, `.py`, `.go` и др. до `256 КБ`, голос и видеокружочки (`video_note`) до `10 МБ` через Whisper, картинки и фото-документы до `5 МБ`.
+- **PNG-схемы (`draw_diagram`):** построение геометрических/блочных Mermaid-схем (`flowchart`, `mindmap`, `sequence`, `gantt`, `timeline`, строго без лиц) и отправка готовым PNG через `kroki.io` → `mermaid.ink`.
+- **План дня, задачи и 3 проактивных чек-ина:** трекер задач `tasks` в D1 с напоминаниями по времени и 3 непересекающихся проактивных чек-ина (`09:00` утро с задачами и итогом обучения, `14:00` день, `21:00` вечер).
 
-## Команды бота
+## Опциональные команды бота
 
-- `/start`, `/help` — приветствие и справка по возможностям
-- `/think <вопрос>` — глубокий пошаговый разбор сложной задачи
-- `/remember <текст>` — сохранить факт, правило (`rule: ...`) или знание (`knowledge: ...`)
-- `/memory`, `/forget <id | all>` — просмотр и удаление записей памяти
-- `/reset` — очистить историю диалога (долговременная память остаётся)
-- `/model [алиас | default]` — текущая модель или переключение (`smart`, `ultra`, `gpt120`, `qwen`, `cf`, `gemini`, `gemma`, `default`)
-- `/search <запрос>` — веб-поиск со сводкой и ссылками
-- `/remind <когда> | <текст>` — напоминание (`15m`, `через 30 мин`, `18:30`, `завтра 09:00`, `2026-12-20 14:00`, `daily 09:00`)
-- `/reminders`, `/delremind <id>` — список и удаление напоминаний
-- `/tz [пояс]` — часовой пояс (`Europe/Moscow`, `MSK`, `UTC+3`)
-- `/digest [HH:MM | on | off]` — настройка утреннего дайджеста
+- `/start`, `/help` — приветствие и список ярлыков
+- `/plan [фокус]`, `/tasks [задача]`, `/done <id>` — план дня, список, добавление и завершение задач
+- `/diagram <тема>` — построить и прислать PNG-схему
+- `/lessons`, `/memory`, `/remember <текст>`, `/forget <id | all>` — уроки самообучения и долговременная память (`rule:`, `lesson:`, `knowledge:`)
+- `/checkins [on | off | 09:00 14:00 21:00]` — настройка 3 ежедневных чек-инов
+- `/think <вопрос>`, `/search <запрос>`, `/model [алиас | default]`, `/reset`
+- `/remind <когда> | <текст>`, `/reminders`, `/delremind <id>`, `/tz [пояс]`, `/digest [HH:MM | on | off]`
 
 ---
 
 ## Деплой на Cloudflare Workers Free (`worker/`)
 
-1. Установи зависимости и прогони полную локальную проверку (генерация типов Wrangler, TypeScript и Miniflare Vitest):
+1. Установи зависимости и прогони полную локальную проверку (типы Wrangler, TypeScript и Miniflare Vitest):
    ```powershell
    cd worker
    npm install
    npm run check
    ```
-2. Создай базу D1 и впиши полученный `database_id` в `worker/wrangler.jsonc`:
+2. Примени миграции D1 и задеплой Worker:
    ```powershell
-   npx wrangler d1 create qwen-tg-assistant-db
    npx wrangler d1 migrations apply qwen-tg-assistant-db --remote
-   ```
-3. Загрузи секреты в Cloudflare (значения никуда не коммитятся):
-   ```powershell
-   npx wrangler secret put TELEGRAM_BOT_TOKEN
-   npx wrangler secret put WEBHOOK_SECRET
-   npx wrangler secret put ALLOWED_USER_IDS
-   npx wrangler secret put GROQ_API_KEY
-   npx wrangler secret put OPENROUTER_API_KEY
-   npx wrangler secret put GEMINI_API_KEY
-   ```
-   *(Опционально `TAVILY_API_KEY` для приоритетного поиска.)*
-4. Задеплой Worker (Cron `*/5 * * * *` подхватится автоматически) и привяжи вебхук Telegram:
-   ```powershell
    npx wrangler deploy --dry-run
    npx wrangler deploy
    ```
-   Затем вызови Telegram `setWebhook` на `https://<твой-worker>.workers.dev/webhook` с параметром `secret_token=<WEBHOOK_SECRET>` (Telegram будет передавать его в заголовке `X-Telegram-Bot-Api-Secret-Token`).
+3. Секреты хранятся зашифрованными в Cloudflare (`TELEGRAM_BOT_TOKEN`, `WEBHOOK_SECRET`, `ALLOWED_USER_IDS`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, опционально `TAVILY_API_KEY`).
 
 ---
 

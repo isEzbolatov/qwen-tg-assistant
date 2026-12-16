@@ -44,6 +44,9 @@ describe("Stage 06b: Worker E2E", () => {
       env.DB.prepare("DELETE FROM reminders"),
       env.DB.prepare("DELETE FROM digest_log"),
       env.DB.prepare("DELETE FROM processed_updates"),
+      env.DB.prepare("DELETE FROM tasks"),
+      env.DB.prepare("DELETE FROM checkin_log"),
+      env.DB.prepare("DELETE FROM consolidation_log"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -184,6 +187,7 @@ describe("Stage 06b: Worker E2E", () => {
 
   it("handles voice, photo, and rejects oversized voice files cleanly", async () => {
     const sentMessages: string[] = [];
+    let sendPhotoCalls = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/getFile")) {
@@ -193,10 +197,32 @@ describe("Stage 06b: Worker E2E", () => {
         return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { status: 200 });
       }
       if (url.includes("api.groq.com/openai/v1/audio/transcriptions")) {
-        return Response.json({ text: "Привет голосом" });
+        return Response.json({ text: "Нарисуй схему потока" });
+      }
+      if (url.includes("kroki.io/mermaid/png")) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d]), { status: 200 });
       }
       if (url.includes("api.groq.com/openai/v1/chat/completions")) {
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ role: string; content: string }> };
+        if (String(reqBody.messages[0]?.content ?? "").includes("JSON-экстрактор")) {
+          return Response.json({ choices: [{ message: { content: '{"add":[],"delete_ids":[]}' } }] });
+        }
+        const hasToolMsg = reqBody.messages.some((m) => m.role === "tool");
+        if (!hasToolMsg && String(reqBody.messages.at(-1)?.content ?? "").includes("Нарисуй схему")) {
+          return Response.json({
+            choices: [{
+              message: {
+                content: "",
+                tool_calls: [{ id: "d1", type: "function", function: { name: "draw_diagram", arguments: '{"mermaid_code":"flowchart TD\\nA-->B","caption":"Готово"}' } }],
+              },
+            }],
+          });
+        }
         return Response.json({ choices: [{ message: { content: "Ответ на медиа" } }] });
+      }
+      if (url.endsWith("/sendPhoto")) {
+        sendPhotoCalls += 1;
+        return Response.json({ ok: true });
       }
       if (url.endsWith("/sendMessage")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { text: string };
@@ -213,7 +239,7 @@ describe("Stage 06b: Worker E2E", () => {
         message: {
           chat: { id: 101, type: "private" },
           from: { id: 101 },
-          voice: { file_id: "v_ok", file_size: 4, mime_type: "audio/ogg" },
+          video_note: { file_id: "vn_ok", file_size: 4 },
         },
       })),
       TEST_ENV,
@@ -246,6 +272,7 @@ describe("Stage 06b: Worker E2E", () => {
     );
     await waitOnExecutionContext(ctx);
     expect(sentMessages.filter((m) => m === "Ответ на медиа")).toHaveLength(2);
+    expect(sendPhotoCalls).toBe(1);
     expect(sentMessages.some((m) => m.includes("превышает лимит"))).toBe(true);
   });
 

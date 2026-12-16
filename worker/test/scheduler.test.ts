@@ -13,6 +13,7 @@ import {
   splitRemindArgs,
 } from "../src/services/scheduleParse";
 import { SchedulerService } from "../src/services/scheduler";
+import { MemoryService } from "../src/services/memory";
 import { D1Storage } from "../src/storage/d1";
 
 const BASE_CONFIG: AppConfig = {
@@ -92,6 +93,10 @@ describe("Stage 04: SchedulerService", () => {
       env.DB.prepare("DELETE FROM reminders"),
       env.DB.prepare("DELETE FROM digest_log"),
       env.DB.prepare("DELETE FROM processed_updates"),
+      env.DB.prepare("DELETE FROM tasks"),
+      env.DB.prepare("DELETE FROM checkin_log"),
+      env.DB.prepare("DELETE FROM consolidation_log"),
+      env.DB.prepare("DELETE FROM memories"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -148,5 +153,48 @@ describe("Stage 04: SchedulerService", () => {
     expect(await scheduler.runDueJobs(async (_uid, text) => { sent.push(text); }, tick)).toBe(0);
     expect(await storage.claimUpdate(1, tick.toISOString())).toBe(true);
     expect(await storage.claimUpdate(2, tick.toISOString())).toBe(false);
+  });
+
+  it("delivers non-overlapping morning/midday/evening checkins, due tasks per userId, consolidation >= 04:00, and guards digest_log", async () => {
+    const llmCalls: string[] = [];
+    const memoryRouter = {
+      async chat(opts: { messages: ReadonlyArray<{ content: string | readonly unknown[] }> }) {
+        llmCalls.push(String(opts.messages[0]?.content ?? ""));
+        return { text: '{"add":[],"delete_ids":[]}', toolCalls: [], provider: "groq" as const, model: "openai/gpt-oss-120b" };
+      },
+      async transcribe() { return ""; },
+    };
+    const memory = new MemoryService(storage, memoryRouter);
+    for (let i = 0; i < 6; i += 1) await memory.remember(101, "fact", `Факт для ревизии #${i}`);
+
+    const scheduler = new SchedulerService(storage, memoryRouter, BASE_CONFIG, memory);
+    const task1 = await scheduler.addTask(101, "Подготовить отчёт", { dueDate: "2026-12-20", dueTime: "10:00", priority: "high" });
+    await storage.addTask(202, "Чужая задача", { dueDate: "2026-12-20", dueTime: "09:00", priority: "high" });
+
+    // Morning already satisfied by legacy digest_log -> should not double-send morning at 10:15
+    await storage.markDigestSent(101, "2026-12-20");
+    const sent: string[] = [];
+    const tickMorning = new Date("2026-12-20T07:15:00Z"); // 10:15 MSK (< 14:00)
+    expect(await scheduler.runDueJobs(async (_uid, text) => { sent.push(text); }, tickMorning)).toBe(1); // only task1 due
+    expect(sent[0]).toContain(`📌 Напоминание по задаче (#${task1}): Подготовить отчёт`);
+    expect(await storage.hasConsolidationForDate(101, "2026-12-20")).toBe(true);
+
+    // Midday failure does not mark checkin_log; retry succeeds
+    const tickMidday = new Date("2026-12-20T11:30:00Z"); // 14:30 MSK
+    let failNext = true;
+    await scheduler.runDueJobs(async (_uid, text) => {
+      if (failNext) { failNext = false; throw new Error("Telegram timeout"); }
+      sent.push(text);
+    }, tickMidday);
+    expect(await storage.hasCheckinForSlot(101, "2026-12-20", "midday")).toBe(false);
+    expect(await scheduler.runDueJobs(async (_uid, text) => { sent.push(text); }, tickMidday)).toBe(1);
+    expect(await storage.hasCheckinForSlot(101, "2026-12-20", "midday")).toBe(true);
+
+    // Evening window >= 21:00
+    const tickEvening = new Date("2026-12-20T18:10:00Z"); // 21:10 MSK
+    expect(await scheduler.runDueJobs(async (_uid, text) => { sent.push(text); }, tickEvening)).toBe(1);
+    expect(await storage.hasCheckinForSlot(101, "2026-12-20", "evening")).toBe(true);
+    expect(await scheduler.runDueJobs(async (_uid, text) => { sent.push(text); }, tickEvening)).toBe(0);
+    expect(llmCalls.some((s) => s.includes("JSON-редактор"))).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
 export type ProviderName = "openrouter" | "groq" | "cf" | "gemini";
+export type TaskProfile = "fast" | "code" | "deep" | "long";
 
 export type ContentPart =
   | { readonly type: "text"; readonly text: string }
@@ -47,6 +48,7 @@ export interface ChatRequestOptions {
   readonly disableThinking?: boolean;
   readonly deepThink?: boolean;
   readonly preferFast?: boolean;
+  readonly taskProfile?: TaskProfile;
   readonly allowOpenrouterFallback?: boolean;
   readonly deadlineMs?: number;
   readonly hopTimeoutMs?: number;

@@ -1,8 +1,20 @@
 import type { AppConfig } from "../config/env";
-import { LLMConfigurationError, type ProviderName } from "./types";
+import {
+  MODEL_ALIASES,
+  SMART_CODE,
+  SMART_FAST,
+  SMART_LONG,
+  SMART_NORMAL,
+  TEXT_ALIASES,
+  VISION_CHAIN,
+  classifyTaskProfile,
+  type Candidate,
+} from "./modelChains";
+import { LLMConfigurationError, type ProviderName, type TaskProfile } from "./types";
+
+export { MODEL_ALIASES, VISION_CHAIN, classifyTaskProfile };
 
 export type ReasoningMode = "none" | "low-only" | "cf-qwen" | "cf-gpt-oss" | "omit";
-type Candidate = readonly [ProviderName, string];
 
 export interface RouteTarget {
   readonly provider: ProviderName;
@@ -13,75 +25,6 @@ export interface RouteTarget {
   readonly reasoningMode: ReasoningMode;
   readonly maxCompletionTokens?: number;
 }
-
-export const MODEL_ALIASES = ["smart", "ultra", "gpt120", "qwen", "cf", "gemini", "gemma", "default"] as const;
-
-const SMART_NORMAL: readonly Candidate[] = [
-  ["openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"],
-  ["groq", "openai/gpt-oss-120b"],
-  ["cf", "@cf/openai/gpt-oss-120b"],
-  ["groq", "qwen/qwen3.8-27b"],
-  ["cf", "@cf/qwen/qwen3.8-27b"],
-  ["gemini", "gemini-flash-latest"],
-  ["openrouter", "openrouter/free"],
-];
-
-const SMART_FAST: readonly Candidate[] = [
-  ["groq", "openai/gpt-oss-120b"],
-  ["cf", "@cf/openai/gpt-oss-120b"],
-  ["groq", "qwen/qwen3.8-27b"],
-  ["cf", "@cf/qwen/qwen3.8-27b"],
-  ["openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"],
-  ["gemini", "gemini-flash-latest"],
-  ["openrouter", "openrouter/free"],
-];
-
-const TEXT_ALIASES: Readonly<Record<string, readonly Candidate[]>> = {
-  ultra: [
-    ["openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"],
-    ["groq", "openai/gpt-oss-120b"],
-    ["cf", "@cf/openai/gpt-oss-120b"],
-    ["openrouter", "openrouter/free"],
-  ],
-  nemotron: [
-    ["openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"],
-    ["groq", "openai/gpt-oss-120b"],
-    ["cf", "@cf/openai/gpt-oss-120b"],
-    ["openrouter", "openrouter/free"],
-  ],
-  gpt120: [
-    ["groq", "openai/gpt-oss-120b"],
-    ["cf", "@cf/openai/gpt-oss-120b"],
-    ["openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"],
-  ],
-  qwen: [
-    ["groq", "qwen/qwen3.8-27b"],
-    ["cf", "@cf/qwen/qwen3.8-27b"],
-    ["openrouter", "openrouter/free"],
-  ],
-  cf: [
-    ["cf", "@cf/openai/gpt-oss-120b"],
-    ["cf", "@cf/qwen/qwen3.8-27b"],
-    ["groq", "openai/gpt-oss-120b"],
-  ],
-  gemini: [
-    ["gemini", "gemini-flash-latest"],
-    ["groq", "openai/gpt-oss-120b"],
-    ["cf", "@cf/qwen/qwen3.8-27b"],
-    ["openrouter", "openrouter/free"],
-  ],
-  gemma: [
-    ["openrouter", "google/gemma-4-31b-it:free"],
-    ["openrouter", "openrouter/free"],
-  ],
-};
-
-export const VISION_CHAIN: readonly Candidate[] = [
-  ["cf", "@cf/qwen/qwen3.8-27b"],
-  ["gemini", "gemini-flash-latest"],
-  ["groq", "qwen/qwen3.8-27b"],
-  ["openrouter", "openrouter/free"],
-];
 
 const ENDPOINTS: Readonly<Record<Exclude<ProviderName, "cf">, string>> = {
   openrouter: "https://openrouter.ai/api/v1",
@@ -126,28 +69,40 @@ function inferCustomCandidates(raw: string): Candidate[] {
   return [["openrouter", raw], ["groq", raw]];
 }
 
+const SMART_BY_PROFILE = {
+  fast: SMART_FAST,
+  code: SMART_CODE,
+  deep: SMART_NORMAL,
+  long: SMART_LONG,
+} as const;
+
+function pickSmartChain(preferFast: boolean, taskProfile?: TaskProfile): readonly Candidate[] {
+  if (preferFast) return SMART_FAST;
+  return taskProfile ? SMART_BY_PROFILE[taskProfile] : SMART_NORMAL;
+}
+
 export interface RouteOptions {
   readonly modelOverride?: string | null;
   readonly isVision: boolean;
   readonly preferFast: boolean;
+  readonly taskProfile?: TaskProfile;
   readonly allowOpenrouter: boolean;
   readonly deepThink?: boolean;
 }
 
 export function resolveRoute(config: AppConfig, hasWorkersAi: boolean, opts: RouteOptions): RouteTarget[] {
-  const smartList = opts.preferFast ? SMART_FAST : SMART_NORMAL;
+  const smartList = pickSmartChain(opts.preferFast, opts.taskProfile);
   const raw = (opts.modelOverride ?? "").trim();
   const effectiveRaw = raw || config.defaultModel;
   const key = effectiveRaw.toLowerCase();
+  const isSmartKey = key === "smart" || key === "default" || key === "auto";
   const aliasTargets = Object.hasOwn(TEXT_ALIASES, key) ? TEXT_ALIASES[key] : undefined;
 
   const candidates: Candidate[] = [];
   if (opts.isVision) {
-    if (raw && key !== "smart" && key !== "default" && !aliasTargets) {
-      candidates.push(...inferCustomCandidates(raw));
-    }
+    if (raw && !isSmartKey && !aliasTargets) candidates.push(...inferCustomCandidates(raw));
     candidates.push(...VISION_CHAIN);
-  } else if (key === "smart" || key === "default") {
+  } else if (isSmartKey) {
     candidates.push(...smartList);
   } else if (aliasTargets) {
     candidates.push(...aliasTargets);

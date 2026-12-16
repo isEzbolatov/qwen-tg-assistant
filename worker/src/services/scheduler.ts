@@ -1,9 +1,17 @@
 import type { AppConfig } from "../config/env";
 import type { LLMRouter } from "../llm/types";
-import type { ReminderRecord, Storage } from "../storage/models";
+import type { AddTaskOptions, CheckinSlot, ReminderRecord, Storage, TaskRecord, TaskStatus } from "../storage/models";
+import {
+  buildCheckinPromptAndFallback,
+  getCheckinSettings,
+  resolveActiveCheckinSlot,
+  setCheckinSettings,
+  type CheckinSettings,
+  type CheckinSettingsPatch,
+} from "./checkins";
+import type { MemoryService } from "./memory";
 import {
   advanceDailyRun,
-  buildDigestPrompts,
   getLocalParts,
   parseDigestTime,
   parseReminderWhen,
@@ -27,12 +35,13 @@ const PRUNE_UPDATES_AGE_MS = 7 * 86_400_000;
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 const toLocalDateStr = (y: number, m: number, d: number): string => `${y}-${pad2(m)}-${pad2(d)}`;
 
-/** Stateless Cloudflare cron/user scheduler for reminders, digests, and update dedup pruning. */
+/** Stateless Cloudflare cron/user scheduler for reminders, tasks, daily consolidation, and 3x check-ins. */
 export class SchedulerService {
   constructor(
     private readonly storage: Storage,
     private readonly llm: LLMRouter,
     private readonly config: AppConfig,
+    private readonly memory?: MemoryService,
   ) {}
 
   async getTimezone(userId: number): Promise<string> {
@@ -57,19 +66,22 @@ export class SchedulerService {
 
   async setDigestSettings(userId: number, value: string): Promise<DigestSettings> {
     const { enabled, timeHhmm } = parseDigestTime(value);
-    await this.storage.setSetting(userId, SETTING_DIGEST_ENABLED, enabled ? "1" : "0");
-    if (timeHhmm !== null) {
-      await this.storage.setSetting(userId, SETTING_DIGEST_TIME, timeHhmm);
-    }
-    return this.getDigestSettings(userId);
+    const next = await setCheckinSettings(this.storage, userId, this.config.defaultDigestTime, {
+      enabled,
+      ...(timeHhmm !== null ? { morning: timeHhmm } : {}),
+    });
+    return { enabled: next.enabled, timeHhmm: next.morning };
   }
 
-  async scheduleReminder(
-    userId: number,
-    whenExpr: string,
-    text: string,
-    nowUtc = new Date(),
-  ): Promise<ReminderRecord> {
+  getCheckinSettings(userId: number): Promise<CheckinSettings> {
+    return getCheckinSettings(this.storage, userId, this.config.defaultDigestTime);
+  }
+
+  setCheckinSettings(userId: number, patch: CheckinSettingsPatch): Promise<CheckinSettings> {
+    return setCheckinSettings(this.storage, userId, this.config.defaultDigestTime, patch);
+  }
+
+  async scheduleReminder(userId: number, whenExpr: string, text: string, nowUtc = new Date()): Promise<ReminderRecord> {
     const cleanedText = text.trim().slice(0, MAX_REMINDER_TEXT_LEN).trim();
     if (!cleanedText) throw new Error("Текст напоминания не должен быть пустым.");
     const tz = await this.getTimezone(userId);
@@ -94,6 +106,19 @@ export class SchedulerService {
     return this.storage.deleteReminder(userId, reminderId);
   }
 
+  addTask(userId: number, title: string, opts?: AddTaskOptions): Promise<number> {
+    return this.storage.addTask(userId, title, opts);
+  }
+
+  listTasks(userId: number, status?: TaskStatus, dueDate?: string): Promise<TaskRecord[]> {
+    return this.storage.listTasks(userId, status, dueDate);
+  }
+
+  async completeTask(userId: number, taskId: number): Promise<boolean> {
+    if (!Number.isInteger(taskId) || taskId <= 0) return false;
+    return this.storage.completeTask(userId, taskId);
+  }
+
   private async processDueReminders(notifier: Notifier, nowUtc: Date): Promise<number> {
     let sent = 0;
     const nowIso = nowUtc.toISOString();
@@ -104,28 +129,33 @@ export class SchedulerService {
         console.warn(JSON.stringify({ event: "reminder_notify_failed", id: rem.id, detail: err instanceof Error ? err.name : "Error" }));
         continue;
       }
-      let nextRunIso: string | null = null;
-      if (rem.rruleInterval === "daily") {
-        const tz = await this.getTimezone(rem.userId);
-        nextRunIso = advanceDailyRun(rem.runAtUtc, tz, nowUtc).toISOString();
-      }
+      const nextRunIso =
+        rem.rruleInterval === "daily"
+          ? advanceDailyRun(rem.runAtUtc, await this.getTimezone(rem.userId), nowUtc).toISOString()
+          : null;
       await this.storage.markReminderSent(rem.id, nextRunIso, nowIso);
       sent += 1;
     }
     return sent;
   }
 
-  private async buildDigestText(userId: number, timeZone: string, nowUtc: Date): Promise<string> {
+  private async buildCheckinText(userId: number, slot: CheckinSlot, timeZone: string, nowUtc: Date): Promise<string> {
     const nowLocal = getLocalParts(nowUtc, timeZone);
     const todayDate = toLocalDateStr(nowLocal.year, nowLocal.month, nowLocal.day);
-    const todayLines: string[] = [];
-    for (const rem of await this.storage.listReminders(userId)) {
+    const [allTasks, allReminders, latestConsolidation] = await Promise.all([
+      this.storage.listTasks(userId, "todo"),
+      slot === "morning" ? this.storage.listReminders(userId) : Promise.resolve([]),
+      slot === "morning" ? this.storage.getLatestConsolidation(userId) : Promise.resolve(null),
+    ]);
+    const todayTasks = allTasks.filter((t) => !t.dueDate || t.dueDate <= todayDate);
+    const todayRemLines: string[] = [];
+    for (const rem of allReminders) {
       const rp = getLocalParts(new Date(rem.runAtUtc), timeZone);
       if (toLocalDateStr(rp.year, rp.month, rp.day) === todayDate) {
-        todayLines.push(`- ${pad2(rp.hour)}:${pad2(rp.minute)} — ${rem.text}`);
+        todayRemLines.push(`- ${pad2(rp.hour)}:${pad2(rp.minute)} — ${rem.text}`);
       }
     }
-    const { prompt, fallback } = buildDigestPrompts(nowLocal, todayLines);
+    const { prompt, fallback } = buildCheckinPromptAndFallback(slot, nowLocal, todayTasks, todayRemLines, latestConsolidation);
     try {
       const resp = await this.llm.chat({
         messages: [{ role: "user", content: prompt }],
@@ -134,33 +164,52 @@ export class SchedulerService {
       });
       return resp.text.trim() || fallback;
     } catch (err) {
-      console.warn(JSON.stringify({ event: "digest_llm_fallback", detail: err instanceof Error ? err.name : "Error" }));
+      console.warn(JSON.stringify({ event: "digest_llm_fallback", slot, detail: err instanceof Error ? err.name : "Error" }));
       return fallback;
     }
   }
 
-  private async processDueDigests(notifier: Notifier, nowUtc: Date): Promise<number> {
+  private async processUserCheckinsAndTasks(notifier: Notifier, nowUtc: Date): Promise<number> {
     let sent = 0;
     const nowIso = nowUtc.toISOString();
     const userIds = Array.from(this.config.allowedUserIds).sort((a, b) => a - b);
     for (const uid of userIds) {
-      const settings = await this.getDigestSettings(uid);
-      if (!settings.enabled) continue;
       const tz = await this.getTimezone(uid);
       const local = getLocalParts(nowUtc, tz);
       const localDate = toLocalDateStr(local.year, local.month, local.day);
       const localHhmm = `${pad2(local.hour)}:${pad2(local.minute)}`;
-      if (localHhmm < settings.timeHhmm || (await this.storage.hasDigestForDate(uid, localDate))) {
-        continue;
+
+      for (const task of await this.storage.getDueTasks(uid, localDate, localHhmm)) {
+        try {
+          await notifier(uid, `📌 Напоминание по задаче (#${task.id}): ${task.title}`);
+        } catch (err) {
+          console.warn(JSON.stringify({ event: "task_notify_failed", id: task.id, detail: err instanceof Error ? err.name : "Error" }));
+          continue;
+        }
+        await this.storage.markTaskReminded(uid, task.id, nowIso);
+        sent += 1;
       }
-      const text = await this.buildDigestText(uid, tz, nowUtc);
+
+      if (this.memory && localHhmm >= "04:00") {
+        try { await this.memory.consolidateForDate(uid, localDate); }
+        catch (err) { console.warn(JSON.stringify({ event: "consolidate_cron_failed", detail: err instanceof Error ? err.name : "Error" })); }
+      }
+
+      const settings = await this.getCheckinSettings(uid);
+      if (!settings.enabled) continue;
+      const slot = resolveActiveCheckinSlot(localHhmm, settings);
+      if (!slot || (await this.storage.hasCheckinForSlot(uid, localDate, slot))) continue;
+      if (slot === "morning" && (await this.storage.hasDigestForDate(uid, localDate))) continue;
+
+      const text = await this.buildCheckinText(uid, slot, tz, nowUtc);
       try {
         await notifier(uid, text);
       } catch (err) {
-        console.warn(JSON.stringify({ event: "digest_notify_failed", detail: err instanceof Error ? err.name : "Error" }));
+        console.warn(JSON.stringify({ event: "checkin_notify_failed", slot, detail: err instanceof Error ? err.name : "Error" }));
         continue;
       }
-      await this.storage.markDigestSent(uid, localDate, nowIso);
+      await this.storage.markCheckinSent(uid, localDate, slot, nowIso);
+      if (slot === "morning") await this.storage.markDigestSent(uid, localDate, nowIso);
       sent += 1;
     }
     return sent;
@@ -168,12 +217,12 @@ export class SchedulerService {
 
   async runDueJobs(notifier: Notifier, nowUtc = new Date()): Promise<number> {
     const remindersSent = await this.processDueReminders(notifier, nowUtc);
-    const digestsSent = await this.processDueDigests(notifier, nowUtc);
+    const otherSent = await this.processUserCheckinsAndTasks(notifier, nowUtc);
     try {
       await this.storage.pruneOldUpdates(new Date(nowUtc.getTime() - PRUNE_UPDATES_AGE_MS).toISOString());
     } catch (err) {
       console.warn(JSON.stringify({ event: "prune_updates_failed", detail: err instanceof Error ? err.name : "Error" }));
     }
-    return remindersSent + digestsSent;
+    return remindersSent + otherSent;
   }
 }

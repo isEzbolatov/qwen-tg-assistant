@@ -26,7 +26,7 @@ function createServices(env: RuntimeEnv): WorkerServices {
   const router = new CloudflareLLMRouter(config, env.AI);
   const memory = new MemoryService(storage, router);
   const search = new SearchService(config.tavilyApiKey);
-  const scheduler = new SchedulerService(storage, router, config);
+  const scheduler = new SchedulerService(storage, router, config, memory);
   const assistant = new AssistantService({ storage, router, memory, scheduler, search, config, ai: env.AI });
   const telegram = new TelegramClient(config.telegramBotToken);
   return { config, storage, scheduler, assistant, memory, telegram };
