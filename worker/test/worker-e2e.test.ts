@@ -6,9 +6,12 @@ import {
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeEnv } from "../src/config/env";
+import { loadAppConfig, type RuntimeEnv } from "../src/config/env";
 import worker from "../src/index";
+import { CloudflareLLMRouter } from "../src/llm/router";
+import { SearchService } from "../src/services/search";
 import { D1Storage } from "../src/storage/d1";
+import { TelegramClient } from "../src/telegram/client";
 
 const SECRET = "hook_secret_123";
 const TEST_ENV: Env & RuntimeEnv = {
@@ -244,5 +247,29 @@ describe("Stage 06b: Worker E2E", () => {
     await waitOnExecutionContext(ctx);
     expect(sentMessages.filter((m) => m === "Ответ на медиа")).toHaveLength(2);
     expect(sentMessages.some((m) => m.includes("превышает лимит"))).toBe(true);
+  });
+
+  it("never binds `this` to class instances when invoking strict native-like fetch", async () => {
+    const strictFetch = (async function (this: unknown, input: RequestInfo | URL): Promise<Response> {
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("api.groq.com")) {
+        return Response.json({ choices: [{ message: { content: "ok-llm" } }] });
+      }
+      if (url.includes("wikipedia.org")) {
+        return Response.json({ query: { search: [{ title: "Test", snippet: "Body" }] } });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const tg = new TelegramClient("123:ABC", strictFetch);
+    await expect(tg.sendMessageSafe(101, "hi")).resolves.toBeUndefined();
+
+    const router = new CloudflareLLMRouter(loadAppConfig(TEST_ENV), undefined, strictFetch);
+    const llmOut = await router.chat({ messages: [{ role: "user", content: "hi" }], modelOverride: "gpt120" });
+    expect(llmOut.text).toBe("ok-llm");
+
+    const search = new SearchService("", strictFetch);
+    expect(await search.search("test")).toHaveLength(1);
   });
 });

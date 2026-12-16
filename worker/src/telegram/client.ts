@@ -39,7 +39,7 @@ function isSafeFilePath(filePath: string): boolean {
 export class TelegramClient implements TelegramSender {
   constructor(
     private readonly botToken: string,
-    private readonly fetchFn: typeof fetch = fetch,
+    private readonly fetchFn: typeof fetch = (input, init) => fetch(input, init),
   ) {}
 
   private logApiError(event: string, err: unknown, extra?: Record<string, unknown>): void {
@@ -48,8 +48,9 @@ export class TelegramClient implements TelegramSender {
   }
 
   private async postMethod(method: string, body: Record<string, unknown>, timeoutMs: number): Promise<Response> {
+    const doFetch = this.fetchFn;
     try {
-      return await this.fetchFn(`https://api.telegram.org/bot${this.botToken}/${method}`, {
+      return await doFetch(`https://api.telegram.org/bot${this.botToken}/${method}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -129,8 +130,9 @@ export class TelegramClient implements TelegramSender {
     }
 
     let fileResp: Response;
+    const doFetch = this.fetchFn;
     try {
-      fileResp = await this.fetchFn(`https://api.telegram.org/file/bot${this.botToken}/${rawPath}`, {
+      fileResp = await doFetch(`https://api.telegram.org/file/bot${this.botToken}/${rawPath}`, {
         signal: AbortSignal.timeout(10_000),
       });
     } catch (err) {

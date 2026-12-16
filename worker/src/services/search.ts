@@ -30,11 +30,12 @@ function unwrapDdgHref(rawHref: string): string {
 export class SearchService {
   constructor(
     private readonly tavilyApiKey = "",
-    private readonly fetchFn: typeof fetch = fetch,
+    private readonly fetchFn: typeof fetch = (input, init) => fetch(input, init),
   ) {}
 
   private async searchTavily(query: string, limit: number, timeoutMs: number): Promise<SearchResult[]> {
-    const resp = await this.fetchFn("https://api.tavily.com/search", {
+    const doFetch = this.fetchFn;
+    const resp = await doFetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: this.tavilyApiKey, query, max_results: limit, search_depth: "basic" }),
@@ -62,7 +63,8 @@ export class SearchService {
   }
 
   private async searchDuckDuckGo(query: string, limit: number, timeoutMs: number): Promise<SearchResult[]> {
-    const resp = await this.fetchFn(
+    const doFetch = this.fetchFn;
+    const resp = await doFetch(
       `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
       {
         headers: { "User-Agent": "Mozilla/5.0 (compatible; QwenTgWorker/1.0)" },
@@ -119,7 +121,8 @@ export class SearchService {
     const url =
       `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}` +
       `&srlimit=${limit}&format=json&utf8=1`;
-    const resp = await this.fetchFn(url, {
+    const doFetch = this.fetchFn;
+    const resp = await doFetch(url, {
       headers: { "User-Agent": "QwenTgWorker/1.0 (https://github.com/isEzbolatov/qwen-tg-assistant)" },
       signal: AbortSignal.timeout(timeoutMs),
     });

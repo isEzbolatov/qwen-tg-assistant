@@ -143,7 +143,7 @@ export class CloudflareLLMRouter implements LLMRouter {
   constructor(
     private readonly config: AppConfig,
     private readonly ai?: Ai,
-    private readonly fetchFn: typeof fetch = fetch,
+    private readonly fetchFn: typeof fetch = (input, init) => fetch(input, init),
   ) {}
 
   private logWarn(event: string, target: RouteTarget, detail: string): void {
@@ -182,8 +182,9 @@ export class CloudflareLLMRouter implements LLMRouter {
       if (hopMs === null) return null;
 
       let resp: Response;
+      const doFetch = this.fetchFn;
       try {
-        resp = await this.fetchFn(url, {
+        resp = await doFetch(url, {
           method: "POST",
           headers: { Authorization: `Bearer ${target.apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -269,7 +270,8 @@ export class CloudflareLLMRouter implements LLMRouter {
         form.append("model", "whisper-large-v3-turbo");
         form.append("response_format", "json");
         form.append("file", new Blob([audioBytes], { type: mimeType }), filename);
-        const resp = await this.fetchFn("https://api.groq.com/openai/v1/audio/transcriptions", {
+        const doFetch = this.fetchFn;
+        const resp = await doFetch("https://api.groq.com/openai/v1/audio/transcriptions", {
           method: "POST",
           headers: { Authorization: `Bearer ${this.config.groqApiKey}` },
           body: form,
