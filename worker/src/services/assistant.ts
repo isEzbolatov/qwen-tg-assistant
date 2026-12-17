@@ -20,6 +20,7 @@ export { AssistantError, VoiceUnavailableError, type AssistantDeps };
 export interface AssistantResult {
   readonly reply: string;
   readonly photos?: readonly DiagramAttachment[];
+  readonly tasksTouched?: boolean;
   readonly backgroundTask?: Promise<void>;
 }
 
@@ -91,6 +92,7 @@ export class AssistantService {
           })
         : [];
     const collectedPhotos: DiagramAttachment[] = [];
+    let tasksTouched = false;
     const callLoop = (msgs: readonly ChatMessagePayload[], loopTools: readonly ToolDefinition[] | undefined, preferFast: boolean) =>
       callLlmSafe(this.deps.router, msgs, modelOverride, {
         tools: loopTools, preferFast, taskProfile, deepThink: opts.deepThink, deadlineMs: opts.deadlineMs,
@@ -107,6 +109,9 @@ export class AssistantService {
           readWebpageFn: this.deps.readWebpageFn,
           renderDiagramFn: this.deps.renderDiagramFn,
           collectedPhotos,
+          onTasksTouched: () => {
+            tasksTouched = true;
+          },
           deadlineMs: opts.deadlineMs,
         })
       : await callLlmSafe(this.deps.router, workingMessages, modelOverride, {
@@ -127,6 +132,7 @@ export class AssistantService {
     return {
       reply,
       ...(collectedPhotos.length > 0 ? { photos: collectedPhotos } : {}),
+      ...(tasksTouched ? { tasksTouched: true } : {}),
       ...(backgroundTask ? { backgroundTask } : {}),
     };
   }
@@ -197,13 +203,14 @@ export class AssistantService {
 
   async planDay(userId: number, focus = "", deadlineMs?: number): Promise<AssistantResult> {
     const extra = focus.trim() ? ` Пожелания пользователя: ${focus.trim().slice(0, 500)}.` : "";
-    return this.generateAndPersist(
+    const res = await this.generateAndPersist(
       userId,
       "Составь красивый и реалистичный план на сегодня по блокам Утро / День / Вечер с приоритетами " +
         "на основе активных задач и предпочтений." +
         extra,
       { historyText: focus.trim() ? `План дня: ${focus.trim()}` : "План дня", deadlineMs },
     );
+    return { ...res, tasksTouched: true };
   }
 
   async createDiagram(userId: number, topic: string, deadlineMs?: number): Promise<AssistantResult> {

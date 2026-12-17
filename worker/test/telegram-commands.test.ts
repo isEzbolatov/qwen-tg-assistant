@@ -30,6 +30,7 @@ const CONFIG: AppConfig = {
   defaultDigestTime: "09:00",
   maxHistoryMessages: 20,
   autoLearn: true,
+  appBaseUrl: "",
 };
 
 describe("Stage 06a: formatting & TelegramClient", () => {

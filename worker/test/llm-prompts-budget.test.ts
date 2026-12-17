@@ -107,7 +107,7 @@ describe("Stage 02a: providers, prompts, and token budget", () => {
       { id: 99, userId: 1, category: "knowledge", content: "D1 FTS5 релевантное знание", createdAt: "t" },
     ];
     const tasks: TaskRecord[] = [
-      { id: 5, userId: 1, title: "Созвон с командой", dueDate: "2026-12-17", dueTime: "11:00", priority: "high", status: "todo", remindedAt: null, createdAt: "t" },
+      { id: 5, userId: 1, title: "Созвон с командой", dueDate: "2026-12-17", dueTime: "11:00", priority: "high", status: "todo", remindedAt: null, completedDate: null, createdAt: "t" },
     ];
 
     const sys = buildSystemPrompt(memories, "Europe/Moscow", "2026-12-17T10:00+03:00", retrieved, tasks);

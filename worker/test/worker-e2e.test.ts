@@ -47,6 +47,8 @@ describe("Stage 06b: Worker E2E", () => {
       env.DB.prepare("DELETE FROM tasks"),
       env.DB.prepare("DELETE FROM checkin_log"),
       env.DB.prepare("DELETE FROM consolidation_log"),
+      env.DB.prepare("DELETE FROM habit_logs"),
+      env.DB.prepare("DELETE FROM habits"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -58,6 +60,17 @@ describe("Stage 06b: Worker E2E", () => {
   it("handles health check, auth/method/JSON errors, and ignores unauthorized/group updates", async () => {
     const ctx = createExecutionContext();
     expect((await worker.fetch(new Request("https://bot.example.com/health"), TEST_ENV, ctx)).status).toBe(200);
+    const appRes = await worker.fetch(new Request("https://bot.example.com/app"), TEST_ENV, ctx);
+    expect(appRes.status).toBe(200);
+    expect(appRes.headers.get("Content-Type")).toContain("text/html");
+    expect(appRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(appRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(appRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors");
+    const appHtml = await appRes.text();
+    expect(appHtml).toContain("https://telegram.org/js/telegram-web-app.js");
+    expect(appHtml).not.toContain("innerHTML");
+    expect((await worker.fetch(new Request("https://bot.example.com/app", { method: "POST" }), TEST_ENV, ctx)).status).toBe(405);
+    expect((await worker.fetch(new Request("https://bot.example.com/api/dashboard"), TEST_ENV, ctx)).status).toBe(401);
     expect((await worker.fetch(webhookReq("", { method: "GET" }), TEST_ENV, ctx)).status).toBe(405);
     expect((await worker.fetch(webhookReq("{}", { secret: "wrong" }), TEST_ENV, ctx)).status).toBe(401);
     expect((await worker.fetch(webhookReq("{bad-json"), TEST_ENV, ctx)).status).toBe(400);

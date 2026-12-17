@@ -1,3 +1,5 @@
+import * as d1Habits from "./d1Habits";
+import * as d1Msgs from "./d1Messages";
 import * as d1Tasks from "./d1Tasks";
 import { buildFtsMatchQuery, toReminder, toUtcIso, type MemoryRow, type ReminderRow } from "./d1Tasks";
 import {
@@ -7,6 +9,7 @@ import {
   type ChatMessage,
   type CheckinSlot,
   type ConsolidationRecord,
+  type HabitWithStatus,
   type MemoryCategory,
   type MemoryRecord,
   type ReminderInterval,
@@ -14,11 +17,13 @@ import {
   type Storage,
   type TaskRecord,
   type TaskStatus,
+  type TodayTasksSnapshot,
+  type ToggleHabitResult,
+  type ToggleTaskResult,
 } from "./models";
 
 export { buildFtsMatchQuery };
 
-interface MessageRow { id: number; user_id: number; role: string; content: string; created_at: string; }
 const REM_COLS = "id, user_id, text, run_at_utc, rrule_interval, created_at";
 
 /** Parameterized Cloudflare D1 repository enforcing per-user ownership and UTC normalization. */
@@ -29,48 +34,26 @@ export class D1Storage implements Storage {
     return (await this.db.prepare(sql).bind(...params).run()).meta;
   }
 
-  async claimUpdate(updateId: number, nowIso = new Date().toISOString()): Promise<boolean> {
-    const meta = await this.runMeta(
-      "INSERT OR IGNORE INTO processed_updates (update_id, created_at) VALUES (?, ?)",
-      updateId,
-      toUtcIso(nowIso),
-    );
-    return (meta?.changes ?? 0) > 0;
-  }
+  claimUpdate = (updateId: number, nowIso = new Date().toISOString()): Promise<boolean> =>
+    d1Msgs.claimUpdateD1(this.db, updateId, nowIso);
 
-  async pruneOldUpdates(beforeIso: string): Promise<number> {
-    const meta = await this.runMeta("DELETE FROM processed_updates WHERE created_at < ?", toUtcIso(beforeIso));
-    return meta?.changes ?? 0;
-  }
+  pruneOldUpdates = (beforeIso: string): Promise<number> => d1Msgs.pruneOldUpdatesD1(this.db, beforeIso);
 
-  async addMessage(userId: number, role: string, content: string, nowIso = new Date().toISOString()): Promise<void> {
-    await this.runMeta(
-      "INSERT INTO messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-      userId, role, content, toUtcIso(nowIso),
-    );
-  }
+  addMessage = (userId: number, role: string, content: string, nowIso = new Date().toISOString()): Promise<void> =>
+    d1Msgs.addMessageD1(this.db, userId, role, content, nowIso);
 
-  async getRecentMessages(userId: number, limit: number): Promise<ChatMessage[]> {
-    if (!Number.isInteger(limit) || limit <= 0) return [];
-    const res = await this.db
-      .prepare("SELECT id, user_id, role, content, created_at FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?")
-      .bind(userId, limit)
-      .all<MessageRow>();
-    return (res.results ?? []).reverse().map((r) => ({
-      id: r.id, userId: r.user_id, role: r.role, content: r.content, createdAt: r.created_at,
-    }));
-  }
+  getRecentMessages = (userId: number, limit: number): Promise<ChatMessage[]> =>
+    d1Msgs.getRecentMessagesD1(this.db, userId, limit);
 
-  async clearMessages(userId: number): Promise<number> {
-    return (await this.runMeta("DELETE FROM messages WHERE user_id = ?", userId))?.changes ?? 0;
-  }
+  clearMessages = (userId: number): Promise<number> => d1Msgs.clearMessagesD1(this.db, userId);
 
-  async addMemory(
-    userId: number,
-    category: MemoryCategory,
-    content: string,
-    nowIso = new Date().toISOString(),
-  ): Promise<number> {
+  hasDigestForDate = (userId: number, localDate: string): Promise<boolean> =>
+    d1Msgs.hasDigestForDateD1(this.db, userId, localDate);
+
+  markDigestSent = (userId: number, localDate: string, nowIso = new Date().toISOString()): Promise<void> =>
+    d1Msgs.markDigestSentD1(this.db, userId, localDate, nowIso);
+
+  async addMemory(userId: number, category: MemoryCategory, content: string, nowIso = new Date().toISOString()): Promise<number> {
     if (!VALID_MEMORY_CATEGORIES.has(category)) throw new Error(`Unsupported memory category: ${category}`);
     const cleaned = content.trim();
     if (!cleaned) throw new Error("Memory content cannot be empty.");
@@ -99,9 +82,8 @@ export class D1Storage implements Storage {
     return (res.results ?? []).map(d1Tasks.toMemory);
   }
 
-  searchMemories(userId: number, query: string, limit = 8): Promise<MemoryRecord[]> {
-    return d1Tasks.searchMemoriesD1(this.db, userId, query, limit);
-  }
+  searchMemories = (userId: number, query: string, limit = 8): Promise<MemoryRecord[]> =>
+    d1Tasks.searchMemoriesD1(this.db, userId, query, limit);
 
   async deleteMemory(userId: number, memoryId: number): Promise<boolean> {
     const meta = await this.runMeta("DELETE FROM memories WHERE id = ? AND user_id = ?", memoryId, userId);
@@ -109,7 +91,7 @@ export class D1Storage implements Storage {
   }
 
   async clearMemories(userId: number): Promise<number> {
-    // D1 meta.changes includes FTS5 shadow rows changed by memories_ad trigger; RETURNING id gives exact memory count.
+    // D1 meta.changes includes FTS5 shadow rows changed by memories_ad trigger; RETURNING id gives exact count.
     const res = await this.db.prepare("DELETE FROM memories WHERE user_id = ? RETURNING id").bind(userId).all<{ id: number }>();
     return (res.results ?? []).length;
   }
@@ -173,11 +155,7 @@ export class D1Storage implements Storage {
     return (res.results ?? []).map(toReminder);
   }
 
-  async markReminderSent(
-    reminderId: number,
-    nextRunAtUtc: string | null,
-    sentAtIso = new Date().toISOString(),
-  ): Promise<void> {
+  async markReminderSent(reminderId: number, nextRunAtUtc: string | null, sentAtIso = new Date().toISOString()): Promise<void> {
     if (nextRunAtUtc !== null) {
       await this.runMeta("UPDATE reminders SET run_at_utc = ?, sent_at = NULL WHERE id = ?", toUtcIso(nextRunAtUtc), reminderId);
       return;
@@ -190,32 +168,25 @@ export class D1Storage implements Storage {
     return (meta?.changes ?? 0) > 0;
   }
 
-  async hasDigestForDate(userId: number, localDate: string): Promise<boolean> {
-    const row = await this.db
-      .prepare("SELECT 1 AS found FROM digest_log WHERE user_id = ? AND local_date = ?")
-      .bind(userId, localDate)
-      .first<{ found: number }>();
-    return row !== null;
-  }
-
-  async markDigestSent(userId: number, localDate: string, nowIso = new Date().toISOString()): Promise<void> {
-    await this.runMeta(
-      "INSERT OR IGNORE INTO digest_log (user_id, local_date, sent_at) VALUES (?, ?, ?)",
-      userId, localDate, toUtcIso(nowIso),
-    );
-  }
-
   addTask = (userId: number, title: string, opts?: AddTaskOptions): Promise<number> =>
     d1Tasks.addTaskD1(this.db, userId, title, opts);
 
   listTasks = (userId: number, status?: TaskStatus, dueDate?: string): Promise<TaskRecord[]> =>
     d1Tasks.listTasksD1(this.db, userId, status, dueDate);
 
-  completeTask = (userId: number, taskId: number): Promise<boolean> =>
-    d1Tasks.completeTaskD1(this.db, userId, taskId);
+  completeTask = (userId: number, taskId: number, completedDate?: string): Promise<boolean> =>
+    d1Tasks.completeTaskD1(this.db, userId, taskId, completedDate);
 
-  deleteTask = (userId: number, taskId: number): Promise<boolean> =>
-    d1Tasks.deleteTaskD1(this.db, userId, taskId);
+  toggleTask = (userId: number, taskId: number, todayDate: string): Promise<ToggleTaskResult> =>
+    d1Habits.toggleTaskD1(this.db, userId, taskId, todayDate);
+
+  rolloverOverdueTasks = (userId: number, todayDate: string): Promise<number> =>
+    d1Habits.rolloverOverdueTasksD1(this.db, userId, todayDate);
+
+  getTodayTasksSnapshot = (userId: number, todayDate: string): Promise<TodayTasksSnapshot> =>
+    d1Habits.getTodayTasksSnapshotD1(this.db, userId, todayDate);
+
+  deleteTask = (userId: number, taskId: number): Promise<boolean> => d1Tasks.deleteTaskD1(this.db, userId, taskId);
 
   getDueTasks = (userId: number, localDate: string, localHhmm: string): Promise<TaskRecord[]> =>
     d1Tasks.getDueTasksD1(this.db, userId, localDate, localHhmm);
@@ -228,4 +199,16 @@ export class D1Storage implements Storage {
 
   markCheckinSent = (userId: number, localDate: string, slot: CheckinSlot, nowIso?: string): Promise<void> =>
     d1Tasks.markCheckinSentD1(this.db, userId, localDate, slot, nowIso);
+
+  addHabit = (userId: number, title: string, nowIso?: string): Promise<number> =>
+    d1Habits.addHabitD1(this.db, userId, title, nowIso);
+
+  listHabitsForDate = (userId: number, todayDate: string): Promise<HabitWithStatus[]> =>
+    d1Habits.listHabitsForDateD1(this.db, userId, todayDate);
+
+  toggleHabit = (userId: number, habitId: number, todayDate: string, nowIso?: string): Promise<ToggleHabitResult> =>
+    d1Habits.toggleHabitD1(this.db, userId, habitId, todayDate, nowIso);
+
+  deleteHabit = (userId: number, habitId: number): Promise<boolean> =>
+    d1Habits.deleteHabitD1(this.db, userId, habitId);
 }

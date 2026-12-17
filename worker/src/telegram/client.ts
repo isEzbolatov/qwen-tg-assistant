@@ -1,5 +1,6 @@
 import { readBodyLimited } from "../services/webpage";
 import { maskBotToken, splitMessage } from "./formatting";
+import type { InlineKeyboardMarkup } from "./keyboards";
 
 export class TelegramFileTooLargeError extends Error {
   constructor(message: string) {
@@ -16,9 +17,12 @@ export class TelegramClientError extends Error {
 }
 
 export interface TelegramSender {
-  sendMessageSafe(chatId: number, text: string): Promise<void>;
+  sendMessageSafe(chatId: number, text: string, replyMarkup?: InlineKeyboardMarkup): Promise<void>;
   sendPhoto(chatId: number, pngBytes: Uint8Array, caption?: string): Promise<void>;
   sendChatAction(chatId: number, action?: "typing"): Promise<void>;
+  editMessageText?(chatId: number, messageId: number, text: string, replyMarkup?: InlineKeyboardMarkup): Promise<void>;
+  editMessageReplyMarkup?(chatId: number, messageId: number, replyMarkup: InlineKeyboardMarkup): Promise<void>;
+  answerCallbackQuery?(callbackQueryId: string, text?: string): Promise<void>;
 }
 
 interface GetFileResponse {
@@ -69,9 +73,11 @@ export class TelegramClient implements TelegramSender {
       await resp.body?.cancel().catch(() => {});
       return true;
     }
-    if (useMarkdown && resp.status === 400) {
+    if (resp.status === 400) {
       const errBody = await resp.text().catch(() => "");
-      if (errBody.toLowerCase().includes("parse")) return false;
+      const lower = errBody.toLowerCase();
+      if (lower.includes("message is not modified")) return true;
+      if (useMarkdown && lower.includes("parse")) return false;
       console.error(JSON.stringify({ event: "telegram_api_error", method, status: 400 }));
       throw new TelegramClientError(`Telegram ${method} rejected (400)`);
     }
@@ -80,10 +86,29 @@ export class TelegramClient implements TelegramSender {
     throw new TelegramClientError(`Telegram ${method} failed (${resp.status})`);
   }
 
-  private async sendChunk(chatId: number, chunk: string, useMarkdown: boolean): Promise<boolean> {
+  private async sendChunk(
+    chatId: number,
+    chunk: string,
+    useMarkdown: boolean,
+    replyMarkup?: InlineKeyboardMarkup,
+  ): Promise<boolean> {
     const payload: Record<string, unknown> = { chat_id: chatId, text: chunk };
     if (useMarkdown) payload.parse_mode = "Markdown";
+    if (replyMarkup) payload.reply_markup = replyMarkup;
     return this.handlePostResponse("sendMessage", await this.postMethod("sendMessage", payload, 8_000), useMarkdown);
+  }
+
+  private async editChunk(
+    chatId: number,
+    messageId: number,
+    text: string,
+    useMarkdown: boolean,
+    replyMarkup?: InlineKeyboardMarkup,
+  ): Promise<boolean> {
+    const payload: Record<string, unknown> = { chat_id: chatId, message_id: messageId, text };
+    if (useMarkdown) payload.parse_mode = "Markdown";
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    return this.handlePostResponse("editMessageText", await this.postMethod("editMessageText", payload, 8_000), useMarkdown);
   }
 
   private async postPhoto(chatId: number, pngBytes: Uint8Array, caption: string, useMarkdown: boolean): Promise<boolean> {
@@ -95,11 +120,42 @@ export class TelegramClient implements TelegramSender {
     return this.handlePostResponse("sendPhoto", await this.postMethod("sendPhoto", form, 10_000), useMarkdown);
   }
 
-  async sendMessageSafe(chatId: number, text: string): Promise<void> {
-    for (const chunk of splitMessage(text)) {
-      if (!chunk.trim()) continue;
-      const sent = await this.sendChunk(chatId, chunk, true);
-      if (!sent) await this.sendChunk(chatId, chunk, false);
+  async sendMessageSafe(chatId: number, text: string, replyMarkup?: InlineKeyboardMarkup): Promise<void> {
+    const chunks = splitMessage(text).filter((c) => c.trim().length > 0);
+    for (let i = 0; i < chunks.length; i += 1) {
+      const markup = i === chunks.length - 1 ? replyMarkup : undefined;
+      const sent = await this.sendChunk(chatId, chunks[i]!, true, markup);
+      if (!sent) await this.sendChunk(chatId, chunks[i]!, false, markup);
+    }
+  }
+
+  async editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+    replyMarkup?: InlineKeyboardMarkup,
+  ): Promise<void> {
+    const first = splitMessage(text).find((c) => c.trim().length > 0) ?? text;
+    const sent = await this.editChunk(chatId, messageId, first, true, replyMarkup);
+    if (!sent) await this.editChunk(chatId, messageId, first, false, replyMarkup);
+  }
+
+  async editMessageReplyMarkup(chatId: number, messageId: number, replyMarkup: InlineKeyboardMarkup): Promise<void> {
+    await this.handlePostResponse(
+      "editMessageReplyMarkup",
+      await this.postMethod("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: replyMarkup }, 8_000),
+      false,
+    );
+  }
+
+  async answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+    try {
+      const payload: Record<string, unknown> = { callback_query_id: callbackQueryId };
+      if (text) payload.text = text.slice(0, 180);
+      const resp = await this.postMethod("answerCallbackQuery", payload, 4_000);
+      await resp.body?.cancel().catch(() => {});
+    } catch {
+      // Best-effort spinner clear.
     }
   }
 

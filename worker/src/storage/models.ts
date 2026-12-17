@@ -45,7 +45,34 @@ export interface TaskRecord {
   readonly priority: TaskPriority;
   readonly status: TaskStatus;
   readonly remindedAt: string | null;
+  readonly completedDate: string | null;
   readonly createdAt: string;
+}
+
+export interface HabitWithStatus {
+  readonly id: number;
+  readonly userId: number;
+  readonly title: string;
+  readonly doneToday: boolean;
+  readonly streak: number;
+  readonly createdAt: string;
+}
+
+export interface TodayTasksSnapshot {
+  readonly todayDate: string;
+  readonly tasks: readonly TaskRecord[];
+  readonly overdueCount: number;
+}
+
+export interface ToggleTaskResult {
+  readonly found: boolean;
+  readonly status: TaskStatus;
+}
+
+export interface ToggleHabitResult {
+  readonly found: boolean;
+  readonly doneToday: boolean;
+  readonly streak: number;
 }
 
 export interface ConsolidationRecord {
@@ -99,10 +126,17 @@ export interface Storage {
   markDigestSent(userId: number, localDate: string, nowIso?: string): Promise<void>;
   addTask(userId: number, title: string, opts?: AddTaskOptions): Promise<number>;
   listTasks(userId: number, status?: TaskStatus, dueDate?: string): Promise<TaskRecord[]>;
-  completeTask(userId: number, taskId: number): Promise<boolean>;
+  completeTask(userId: number, taskId: number, completedDate?: string): Promise<boolean>;
+  toggleTask(userId: number, taskId: number, todayDate: string): Promise<ToggleTaskResult>;
+  rolloverOverdueTasks(userId: number, todayDate: string): Promise<number>;
+  getTodayTasksSnapshot(userId: number, todayDate: string): Promise<TodayTasksSnapshot>;
   deleteTask(userId: number, taskId: number): Promise<boolean>;
   getDueTasks(userId: number, localDate: string, localHhmm: string): Promise<TaskRecord[]>;
   markTaskReminded(userId: number, taskId: number, nowIso?: string): Promise<void>;
   hasCheckinForSlot(userId: number, localDate: string, slot: CheckinSlot): Promise<boolean>;
   markCheckinSent(userId: number, localDate: string, slot: CheckinSlot, nowIso?: string): Promise<void>;
+  addHabit(userId: number, title: string, nowIso?: string): Promise<number>;
+  listHabitsForDate(userId: number, todayDate: string): Promise<HabitWithStatus[]>;
+  toggleHabit(userId: number, habitId: number, todayDate: string, nowIso?: string): Promise<ToggleHabitResult>;
+  deleteHabit(userId: number, habitId: number): Promise<boolean>;
 }

@@ -20,7 +20,12 @@ import {
   splitRemindArgs,
 } from "./scheduleParse";
 
-export type Notifier = (userId: number, text: string) => Promise<void>;
+export interface NotifierHint {
+  readonly kind: "checkin";
+  readonly localDate: string;
+}
+
+export type Notifier = (userId: number, text: string, hint?: NotifierHint) => Promise<void>;
 
 export interface DigestSettings {
   readonly enabled: boolean;
@@ -106,6 +111,11 @@ export class SchedulerService {
     return this.storage.deleteReminder(userId, reminderId);
   }
 
+  async getTodayLocalDate(userId: number, nowUtc = new Date()): Promise<string> {
+    const local = getLocalParts(nowUtc, await this.getTimezone(userId));
+    return toLocalDateStr(local.year, local.month, local.day);
+  }
+
   addTask(userId: number, title: string, opts?: AddTaskOptions): Promise<number> {
     return this.storage.addTask(userId, title, opts);
   }
@@ -114,9 +124,10 @@ export class SchedulerService {
     return this.storage.listTasks(userId, status, dueDate);
   }
 
-  async completeTask(userId: number, taskId: number): Promise<boolean> {
+  async completeTask(userId: number, taskId: number, completedDate?: string): Promise<boolean> {
     if (!Number.isInteger(taskId) || taskId <= 0) return false;
-    return this.storage.completeTask(userId, taskId);
+    const dateStr = completedDate ?? (await this.getTodayLocalDate(userId));
+    return this.storage.completeTask(userId, taskId, dateStr);
   }
 
   private async processDueReminders(notifier: Notifier, nowUtc: Date): Promise<number> {
@@ -203,7 +214,7 @@ export class SchedulerService {
 
       const text = await this.buildCheckinText(uid, slot, tz, nowUtc);
       try {
-        await notifier(uid, text);
+        await notifier(uid, text, { kind: "checkin", localDate });
       } catch (err) {
         console.warn(JSON.stringify({ event: "checkin_notify_failed", slot, detail: err instanceof Error ? err.name : "Error" }));
         continue;

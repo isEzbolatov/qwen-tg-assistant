@@ -13,6 +13,7 @@
 - **Все форматы файлов и медиа:** `.pdf`, `.docx`, `.odt`, `.xlsx`/`.xls`/`.ods`/`.numbers`/`.svg`/`.bmp` до `4 MiB` (`env.AI.toMarkdown()`), быстрый локальный UTF-8 парсер для `.csv`, `.html`, `.xml`, `.json`, `.ts`, `.py`, `.go` и др. до `256 КБ`, голос и видеокружочки (`video_note`) до `10 МБ` через Whisper, картинки и фото-документы до `5 МБ`.
 - **PNG-схемы (`draw_diagram`):** построение геометрических/блочных Mermaid-схем (`flowchart`, `mindmap`, `sequence`, `gantt`, `timeline`, строго без лиц) и отправка готовым PNG через `kroki.io` → `mermaid.ink`.
 - **План дня, задачи и 3 проактивных чек-ина:** трекер задач `tasks` в D1 с напоминаниями по времени и 3 непересекающихся проактивных чек-ина (`09:00` утро с задачами и итогом обучения, `14:00` день, `21:00` вечер).
+- **Мобильный гибридный виджет (`Mini App /app` + Bot API 9.4 чекбоксы):** компактная шторка по кнопке `📋 План` слева от поля ввода (нативный стиль Telegram, авто-тема, вкладки `Сегодня | Привычки` со счётчиком серий `🔥`, перенос просроченных дел со вчера в 1 тап, фокус-таймер `25 / 50 мин`) плюс цветные кнопки-чекбоксы под планами и чек-инами прямо в чате. Запросы `/api/*` защищены HMAC-SHA256 проверкой Telegram `initData` и `ALLOWED_USER_IDS`.
 
 ## Опциональные команды бота
 
@@ -40,7 +41,7 @@
    npx wrangler deploy --dry-run
    npx wrangler deploy
    ```
-3. Секреты хранятся зашифрованными в Cloudflare (`TELEGRAM_BOT_TOKEN`, `WEBHOOK_SECRET`, `ALLOWED_USER_IDS`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, опционально `TAVILY_API_KEY`).
+3. Секреты хранятся зашифрованными в Cloudflare (`TELEGRAM_BOT_TOKEN`, `WEBHOOK_SECRET`, `ALLOWED_USER_IDS`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, опционально `TAVILY_API_KEY`), а `APP_BASE_URL` задаётся в `worker/wrangler.jsonc` для кнопки `📋 План` (`setChatMenuButton`) и ссылок `web_app`.
 
 ---
 

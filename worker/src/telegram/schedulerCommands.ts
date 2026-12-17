@@ -2,8 +2,10 @@ import { AssistantError, type AssistantResult, type AssistantService } from "../
 import type { MemoryService } from "../services/memory";
 import { formatLocalDateTime } from "../services/scheduleParse";
 import type { SchedulerService } from "../services/scheduler";
+import type { Storage } from "../storage/models";
 import type { TelegramSender } from "./client";
 import { parsePositiveIntId, toSafeUserError } from "./formatting";
+import { buildPlanCard, formatPlanMessageText, type InlineKeyboardMarkup } from "./keyboards";
 
 export interface ParsedCommand {
   readonly name: string;
@@ -20,10 +22,27 @@ export interface CommandDeps {
   readonly assistant: AssistantService;
   readonly memory: MemoryService;
   readonly scheduler: SchedulerService;
+  readonly storage?: Storage;
+  readonly appBaseUrl?: string;
 }
 
-export async function sendAssistantResult(telegram: TelegramSender, chatId: number, res: AssistantResult): Promise<void> {
-  await telegram.sendMessageSafe(chatId, res.reply);
+export async function buildPlanCardForUser(
+  userId: number,
+  deps: { readonly scheduler: SchedulerService; readonly storage?: Storage; readonly appBaseUrl?: string },
+): Promise<InlineKeyboardMarkup | undefined> {
+  if (!deps.storage) return undefined;
+  const todayDate = await deps.scheduler.getTodayLocalDate(userId);
+  const snapshot = await deps.storage.getTodayTasksSnapshot(userId, todayDate);
+  return buildPlanCard(snapshot, deps.appBaseUrl ?? "");
+}
+
+export async function sendAssistantResult(
+  telegram: TelegramSender,
+  chatId: number,
+  res: AssistantResult,
+  replyMarkup?: InlineKeyboardMarkup,
+): Promise<void> {
+  await telegram.sendMessageSafe(chatId, res.reply, replyMarkup);
   for (const photo of res.photos ?? []) {
     await telegram.sendPhoto(chatId, photo.pngBytes, photo.caption);
   }
@@ -34,11 +53,14 @@ export async function runAssistantCommand(
   deps: CommandDeps,
   action: () => Promise<AssistantResult>,
   fallbackError: string,
+  userId?: number,
 ): Promise<CommandResult> {
   await deps.telegram.sendChatAction(chatId, "typing");
   try {
     const res = await action();
-    await sendAssistantResult(deps.telegram, chatId, res);
+    const markup =
+      res.tasksTouched && userId !== undefined ? await buildPlanCardForUser(userId, deps) : undefined;
+    await sendAssistantResult(deps.telegram, chatId, res, markup);
     return res.backgroundTask ? { handled: true, backgroundTask: res.backgroundTask } : { handled: true };
   } catch (err) {
     const msg = err instanceof AssistantError ? err.message : fallbackError;
@@ -65,11 +87,21 @@ export async function handleSchedulerCommand(
   }
 
   if (cmd.name === "plan") {
-    return runAssistantCommand(chatId, deps, () => deps.assistant.planDay(userId, cmd.args, deadlineMs), "Не удалось составить план дня.");
+    return runAssistantCommand(chatId, deps, () => deps.assistant.planDay(userId, cmd.args, deadlineMs), "Не удалось составить план дня.", userId);
   }
 
   if (cmd.name === "tasks") {
     if (!cmd.args) {
+      if (deps.storage) {
+        const todayDate = await deps.scheduler.getTodayLocalDate(userId);
+        const snapshot = await deps.storage.getTodayTasksSnapshot(userId, todayDate);
+        await deps.telegram.sendMessageSafe(
+          chatId,
+          formatPlanMessageText(snapshot),
+          buildPlanCard(snapshot, deps.appBaseUrl ?? ""),
+        );
+        return { handled: true };
+      }
       const items = await deps.scheduler.listTasks(userId, "todo");
       if (items.length === 0) {
         await deps.telegram.sendMessageSafe(chatId, "Активных задач пока нет. Просто скажи голосом, что нужно сделать!");
@@ -84,7 +116,8 @@ export async function handleSchedulerCommand(
       return { handled: true };
     }
     try {
-      const id = await deps.scheduler.addTask(userId, cmd.args);
+      const todayDate = await deps.scheduler.getTodayLocalDate(userId);
+      const id = await deps.scheduler.addTask(userId, cmd.args, { dueDate: todayDate });
       await deps.telegram.sendMessageSafe(chatId, `Задача \`#${id}\` добавлена: ${cmd.args}`);
     } catch (err) {
       await deps.telegram.sendMessageSafe(chatId, toSafeUserError(err, "Не удалось добавить задачу."));

@@ -29,6 +29,7 @@ const BASE_CONFIG: AppConfig = {
   defaultDigestTime: "09:00",
   maxHistoryMessages: 20,
   autoLearn: true,
+  appBaseUrl: "",
 };
 
 function makeLlm(reply: string | Error): LLMRouter {

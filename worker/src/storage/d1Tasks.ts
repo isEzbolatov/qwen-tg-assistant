@@ -16,7 +16,7 @@ import {
 
 export interface MemoryRow { id: number; user_id: number; category: string; content: string; created_at: string; }
 export interface ReminderRow { id: number; user_id: number; text: string; run_at_utc: string; rrule_interval: string | null; created_at: string; }
-interface TaskRow {
+export interface TaskRow {
   id: number;
   user_id: number;
   title: string;
@@ -25,6 +25,7 @@ interface TaskRow {
   priority: string;
   status: string;
   reminded_at: string | null;
+  completed_date: string | null;
   created_at: string;
 }
 interface ConsolidationRow { id: number; user_id: number; local_date: string; summary: string; created_at: string; }
@@ -32,7 +33,7 @@ interface ConsolidationRow { id: number; user_id: number; local_date: string; su
 const FTS_TOKEN_RE = /[\p{L}\p{N}]+/gu;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-const TASK_COLS = "id, user_id, title, due_date, due_time, priority, status, reminded_at, created_at";
+export const TASK_COLS = "id, user_id, title, due_date, due_time, priority, status, reminded_at, completed_date, created_at";
 const MAX_TASK_TITLE_LEN = 300;
 
 export function toUtcIso(raw: string): string {
@@ -59,7 +60,7 @@ export function toReminder(row: ReminderRow): ReminderRecord {
   };
 }
 
-function toTask(row: TaskRow): TaskRecord {
+export function toTask(row: TaskRow): TaskRecord {
   const priority: TaskPriority = VALID_TASK_PRIORITIES.has(row.priority) ? (row.priority as TaskPriority) : "normal";
   return {
     id: row.id,
@@ -70,11 +71,12 @@ function toTask(row: TaskRow): TaskRecord {
     priority,
     status: row.status === "done" ? "done" : "todo",
     remindedAt: row.reminded_at,
+    completedDate: row.completed_date ?? null,
     createdAt: row.created_at,
   };
 }
 
-function validateTaskDate(raw: string): string {
+export function validateTaskDate(raw: string): string {
   const match = DATE_RE.exec(raw.trim());
   if (!match || !validateCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) {
     throw new Error("Некорректная дата задачи (ожидается YYYY-MM-DD).");
@@ -160,7 +162,7 @@ export async function addTaskD1(db: D1Database, userId: number, title: string, o
   const dueTime = opts.dueTime?.trim() || null;
   if (dueTime !== null && !TIME_RE.test(dueTime)) throw new Error("Некорректное время задачи (ожидается HH:MM).");
   const res = await db
-    .prepare("INSERT INTO tasks (user_id, title, due_date, due_time, priority, status, reminded_at, created_at) VALUES (?, ?, ?, ?, ?, 'todo', NULL, ?)")
+    .prepare("INSERT INTO tasks (user_id, title, due_date, due_time, priority, status, reminded_at, completed_date, created_at) VALUES (?, ?, ?, ?, ?, 'todo', NULL, NULL, ?)")
     .bind(userId, cleaned, dueDate, dueTime, priority, toUtcIso(opts.nowIso ?? new Date().toISOString()))
     .run();
   return Number(res.meta.last_row_id);
@@ -175,8 +177,22 @@ export async function listTasksD1(db: D1Database, userId: number, status: TaskSt
   return (res.results ?? []).map(toTask);
 }
 
-export async function completeTaskD1(db: D1Database, userId: number, taskId: number): Promise<boolean> {
-  const res = await db.prepare("UPDATE tasks SET status = 'done' WHERE id = ? AND user_id = ? AND status = 'todo'").bind(taskId, userId).run();
+export async function completeTaskD1(
+  db: D1Database,
+  userId: number,
+  taskId: number,
+  completedDate?: string,
+): Promise<boolean> {
+  const validDate = completedDate?.trim() ? validateTaskDate(completedDate) : null;
+  const res = validDate
+    ? await db
+        .prepare("UPDATE tasks SET status = 'done', completed_date = ? WHERE id = ? AND user_id = ? AND status = 'todo'")
+        .bind(validDate, taskId, userId)
+        .run()
+    : await db
+        .prepare("UPDATE tasks SET status = 'done' WHERE id = ? AND user_id = ? AND status = 'todo'")
+        .bind(taskId, userId)
+        .run();
   return (res.meta?.changes ?? 0) > 0;
 }
 

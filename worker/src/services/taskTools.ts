@@ -22,6 +22,7 @@ export interface ToolExecutionContext {
   readonly readWebpageFn?: typeof readWebpage;
   readonly renderDiagramFn?: typeof renderMermaidToPng;
   readonly collectedPhotos?: DiagramAttachment[];
+  readonly onTasksTouched?: () => void;
   readonly deadlineMs?: number;
 }
 
@@ -98,6 +99,7 @@ export async function handleManageTasks(args: Record<string, unknown>, ctx: Tool
       dueTime: dueTime || null,
       priority,
     });
+    ctx.onTasksTouched?.();
     const when = [dueDate, dueTime].filter(Boolean).join(" ");
     return `Задача #${id} добавлена: ${title}${when ? ` (${when})` : ""}.`;
   }
@@ -107,7 +109,10 @@ export async function handleManageTasks(args: Record<string, unknown>, ctx: Tool
     if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
       return "Ошибка manage_tasks: для complete нужен положительный целый task_id.";
     }
-    return (await ctx.storage.completeTask(ctx.userId, id))
+    const todayDate = await resolveDefaultDueDate(ctx);
+    const done = await ctx.storage.completeTask(ctx.userId, id, todayDate);
+    if (done) ctx.onTasksTouched?.();
+    return done
       ? `Задача #${id} отмечена выполненной.`
       : `Активная задача #${id} не найдена.`;
   }

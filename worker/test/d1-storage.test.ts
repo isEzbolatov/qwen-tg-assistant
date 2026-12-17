@@ -2,6 +2,7 @@ import { applyD1Migrations } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { buildFtsMatchQuery, D1Storage } from "../src/storage/d1";
+import { computeHabitStreak, shiftCalendarDate } from "../src/storage/d1Habits";
 
 describe("Stage 01b: D1Storage", () => {
   let storage: D1Storage;
@@ -18,6 +19,8 @@ describe("Stage 01b: D1Storage", () => {
       env.DB.prepare("DELETE FROM consolidation_log"),
       env.DB.prepare("DELETE FROM tasks"),
       env.DB.prepare("DELETE FROM checkin_log"),
+      env.DB.prepare("DELETE FROM habit_logs"),
+      env.DB.prepare("DELETE FROM habits"),
     ]);
     storage = new D1Storage(env.DB);
   });
@@ -152,5 +155,72 @@ describe("Stage 01b: D1Storage", () => {
     await storage.markCheckinSent(1, "2026-12-17", "morning");
     expect(await storage.hasCheckinForSlot(1, "2026-12-17", "morning")).toBe(true);
     expect(await storage.hasCheckinForSlot(1, "2026-12-17", "midday")).toBe(false);
+  });
+
+  it("supports today task snapshot, toggleTask, completedDate, and rolloverOverdueTasks with user isolation", async () => {
+    const overdue1 = await storage.addTask(1, "Вчерашнее дело", { dueDate: "2026-12-16", dueTime: "10:00", priority: "high" });
+    await storage.markTaskReminded(1, overdue1);
+    const todayTodo = await storage.addTask(1, "Сегодняшнее", { dueDate: "2026-12-17", dueTime: "14:00" });
+    const undatedTodo = await storage.addTask(1, "Без даты");
+    const futureTodo = await storage.addTask(1, "Завтрашнее", { dueDate: "2026-12-18" });
+    const oldDone = await storage.addTask(1, "Старое сделанное", { dueDate: "2026-12-15" });
+    await storage.completeTask(1, oldDone, "2026-12-15");
+    await storage.addTask(2, "Чужая просрочка", { dueDate: "2026-12-15" });
+
+    const snap1 = await storage.getTodayTasksSnapshot(1, "2026-12-17");
+    expect(snap1.overdueCount).toBe(1);
+    expect(snap1.tasks.map((t) => t.id)).toEqual([todayTodo, undatedTodo]);
+
+    expect(await storage.toggleTask(2, todayTodo, "2026-12-17")).toEqual({ found: false, status: "todo" });
+    expect(await storage.toggleTask(1, todayTodo, "2026-12-17")).toEqual({ found: true, status: "done" });
+
+    const snap2 = await storage.getTodayTasksSnapshot(1, "2026-12-17");
+    expect(snap2.tasks.map((t) => [t.id, t.status, t.completedDate])).toEqual([
+      [undatedTodo, "todo", null],
+      [todayTodo, "done", "2026-12-17"],
+    ]);
+
+    expect(await storage.toggleTask(1, todayTodo, "2026-12-17")).toEqual({ found: true, status: "todo" });
+    const moved = await storage.rolloverOverdueTasks(1, "2026-12-17");
+    expect(moved).toBe(1);
+
+    const snap3 = await storage.getTodayTasksSnapshot(1, "2026-12-17");
+    expect(snap3.overdueCount).toBe(0);
+    expect(snap3.tasks.map((t) => t.id)).toEqual([overdue1, todayTodo, undatedTodo]);
+    expect(snap3.tasks.find((t) => t.id === overdue1)?.remindedAt).toBeNull();
+    expect((await storage.listTasks(1, "todo", "2026-12-18")).map((t) => t.id)).toEqual([futureTodo]);
+    expect((await storage.getTodayTasksSnapshot(2, "2026-12-17")).overdueCount).toBe(1);
+  });
+
+  it("computes habit streaks cleanly and enforces ownership on habits and logs", async () => {
+    expect(shiftCalendarDate("2026-03-01", -1)).toBe("2026-02-28");
+    expect(shiftCalendarDate("2024-03-01", -1)).toBe("2024-02-29");
+    expect(computeHabitStreak([], "2026-12-17")).toBe(0);
+    expect(computeHabitStreak(["2026-12-16", "2026-12-15", "2026-12-13"], "2026-12-17")).toBe(2);
+    expect(computeHabitStreak(["2026-12-17", "2026-12-16", "2026-12-15"], "2026-12-17")).toBe(3);
+
+    await expect(storage.addHabit(1, "   ")).rejects.toThrow();
+    const h1 = await storage.addHabit(1, "Чтение 20 минут");
+    const h2 = await storage.addHabit(2, "Чужая привычка");
+
+    expect(await storage.toggleHabit(1, h1, "2026-12-15")).toEqual({ found: true, doneToday: true, streak: 1 });
+    expect(await storage.toggleHabit(1, h1, "2026-12-16")).toEqual({ found: true, doneToday: true, streak: 2 });
+
+    // Morning carry-over on 17th before checking today keeps streak = 2
+    expect(await storage.listHabitsForDate(1, "2026-12-17")).toMatchObject([
+      { id: h1, title: "Чтение 20 минут", doneToday: false, streak: 2 },
+    ]);
+
+    expect(await storage.toggleHabit(1, h1, "2026-12-17")).toEqual({ found: true, doneToday: true, streak: 3 });
+    expect(await storage.toggleHabit(1, h1, "2026-12-17")).toEqual({ found: true, doneToday: false, streak: 2 });
+
+    // IDOR protection on foreign habit
+    expect(await storage.toggleHabit(1, h2, "2026-12-17")).toEqual({ found: false, doneToday: false, streak: 0 });
+    expect(await storage.deleteHabit(1, h2)).toBe(false);
+
+    expect(await storage.deleteHabit(1, h1)).toBe(true);
+    expect(await storage.listHabitsForDate(1, "2026-12-17")).toEqual([]);
+    const leftoverLogs = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM habit_logs WHERE habit_id = ?").bind(h1).first<{ cnt: number }>();
+    expect(leftoverLogs?.cnt).toBe(0);
   });
 });

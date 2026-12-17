@@ -1,8 +1,11 @@
 import { AssistantError, type AssistantResult, type AssistantService, VoiceUnavailableError } from "../services/assistant";
 import type { MemoryService } from "../services/memory";
 import type { SchedulerService } from "../services/scheduler";
+import type { Storage } from "../storage/models";
+import type { TelegramCallbackQuery } from "./callbackHandlers";
 import { TelegramClientError, TelegramFileTooLargeError, type TelegramClient } from "./client";
 import { dispatchCommand } from "./commands";
+import { buildPlanCardForUser, sendAssistantResult } from "./schedulerCommands";
 
 export const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 export const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
@@ -57,6 +60,7 @@ export interface TelegramMessage {
 export interface TelegramUpdate {
   readonly update_id?: number;
   readonly message?: TelegramMessage;
+  readonly callback_query?: TelegramCallbackQuery;
 }
 
 export interface ChatHandlerDeps {
@@ -64,6 +68,8 @@ export interface ChatHandlerDeps {
   readonly assistant: AssistantService;
   readonly memory: MemoryService;
   readonly scheduler: SchedulerService;
+  readonly storage?: Storage;
+  readonly appBaseUrl?: string;
 }
 
 function getDocExt(fileName: string): string {
@@ -89,15 +95,14 @@ function pickPhotoVariant(photos: readonly TelegramPhotoSize[]): TelegramPhotoSi
 
 async function runReply(
   chatId: number,
+  userId: number,
   deps: ChatHandlerDeps,
   action: () => Promise<AssistantResult>,
 ): Promise<Promise<void> | undefined> {
   await deps.telegram.sendChatAction(chatId, "typing");
   const result = await action();
-  await deps.telegram.sendMessageSafe(chatId, result.reply);
-  for (const photo of result.photos ?? []) {
-    await deps.telegram.sendPhoto(chatId, photo.pngBytes, photo.caption);
-  }
+  const markup = result.tasksTouched ? await buildPlanCardForUser(userId, deps) : undefined;
+  await sendAssistantResult(deps.telegram, chatId, result, markup);
   return result.backgroundTask;
 }
 
@@ -120,7 +125,7 @@ export async function handleAuthorizedMessage(
     const spoken = audioMedia ?? message.video_note;
     if (spoken?.file_id) {
       const fallbackMime = audioMedia ? "audio/ogg" : "video/mp4";
-      return await runReply(chatId, deps, async () => {
+      return await runReply(chatId, userId, deps, async () => {
         const bytes = await deps.telegram.downloadFileLimited(spoken.file_id, spoken.file_size, MAX_VOICE_BYTES);
         return deps.assistant.replyVoice(userId, bytes, spoken.mime_type ?? fallbackMime, deadlineMs);
       });
@@ -129,7 +134,7 @@ export async function handleAuthorizedMessage(
     if (message.photo && message.photo.length > 0) {
       const variant = pickPhotoVariant(message.photo);
       if (variant.file_id) {
-        return await runReply(chatId, deps, async () => {
+        return await runReply(chatId, userId, deps, async () => {
           const bytes = await deps.telegram.downloadFileLimited(variant.file_id, variant.file_size, MAX_PHOTO_BYTES);
           return deps.assistant.replyPhoto(userId, bytes, "image/jpeg", message.caption ?? "", deadlineMs);
         });
@@ -143,7 +148,7 @@ export async function handleAuthorizedMessage(
 
       if (mime.startsWith("audio/") || AUDIO_MIME_BY_EXT.has(ext)) {
         const resolvedMime = mime.startsWith("audio/") ? mime : (AUDIO_MIME_BY_EXT.get(ext) ?? "audio/ogg");
-        return await runReply(chatId, deps, async () => {
+        return await runReply(chatId, userId, deps, async () => {
           const bytes = await deps.telegram.downloadFileLimited(doc.file_id, doc.file_size, MAX_VOICE_BYTES);
           return deps.assistant.replyVoice(userId, bytes, resolvedMime, deadlineMs);
         });
@@ -151,13 +156,13 @@ export async function handleAuthorizedMessage(
 
       if ((mime.startsWith("image/") && mime !== "image/svg+xml" && mime !== "image/bmp") || IMAGE_MIME_BY_EXT.has(ext)) {
         const resolvedMime = mime.startsWith("image/") ? mime : (IMAGE_MIME_BY_EXT.get(ext) ?? "image/jpeg");
-        return await runReply(chatId, deps, async () => {
+        return await runReply(chatId, userId, deps, async () => {
           const bytes = await deps.telegram.downloadFileLimited(doc.file_id, doc.file_size, MAX_PHOTO_BYTES);
           return deps.assistant.replyPhoto(userId, bytes, resolvedMime, message.caption ?? "", deadlineMs);
         });
       }
 
-      return await runReply(chatId, deps, async () => {
+      return await runReply(chatId, userId, deps, async () => {
         const bytes = await deps.telegram.downloadFileLimited(doc.file_id, doc.file_size, MAX_DOC_BYTES);
         return deps.assistant.replyDocument(
           userId, doc.file_name ?? "document", doc.mime_type, bytes, message.caption ?? "", deadlineMs,
@@ -167,7 +172,7 @@ export async function handleAuthorizedMessage(
 
     const text = message.text?.trim();
     if (text) {
-      return await runReply(chatId, deps, () => deps.assistant.replyText(userId, text, deadlineMs));
+      return await runReply(chatId, userId, deps, () => deps.assistant.replyText(userId, text, deadlineMs));
     }
 
     await deps.telegram.sendMessageSafe(

@@ -3,8 +3,9 @@ const DIGEST_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 export type RuntimeEnv = Omit<
   Env,
-  "DEFAULT_MODEL" | "DEFAULT_TIMEZONE" | "DEFAULT_DIGEST_TIME" | "MAX_HISTORY_MESSAGES" | "AUTO_LEARN"
+  "DEFAULT_MODEL" | "DEFAULT_TIMEZONE" | "DEFAULT_DIGEST_TIME" | "MAX_HISTORY_MESSAGES" | "AUTO_LEARN" | "APP_BASE_URL"
 > & {
+  APP_BASE_URL?: string;
   DEFAULT_MODEL?: string;
   DEFAULT_TIMEZONE?: string;
   DEFAULT_DIGEST_TIME?: string;
@@ -32,6 +33,7 @@ export interface AppConfig {
   readonly defaultDigestTime: string;
   readonly maxHistoryMessages: number;
   readonly autoLearn: boolean;
+  readonly appBaseUrl: string;
 }
 
 function parseBool(raw: string | undefined, fallback: boolean): boolean {
@@ -95,6 +97,11 @@ export function loadAppConfig(env: RuntimeEnv): AppConfig {
     throw new Error("DEFAULT_DIGEST_TIME must be HH:MM.");
   }
 
+  const rawAppUrl = (env.APP_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  if (rawAppUrl && (!rawAppUrl.startsWith("https://") || /\s/.test(rawAppUrl))) {
+    throw new Error("APP_BASE_URL must start with https://.");
+  }
+
   return {
     telegramBotToken,
     webhookSecret,
@@ -108,5 +115,6 @@ export function loadAppConfig(env: RuntimeEnv): AppConfig {
     defaultDigestTime,
     maxHistoryMessages: parseIntRange(env.MAX_HISTORY_MESSAGES, 20, "MAX_HISTORY_MESSAGES", 1, 200),
     autoLearn: parseBool(env.AUTO_LEARN, true),
+    appBaseUrl: rawAppUrl,
   };
 }

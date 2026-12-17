@@ -26,6 +26,7 @@
     "crons": ["*/5 * * * *"]
   },
   "vars": {
+    "APP_BASE_URL": "https://qwen-tg-assistant.qwen-tg-assistant-worker.workers.dev",
     "DEFAULT_MODEL": "smart",
     "DEFAULT_TIMEZONE": "Europe/Moscow",
     "DEFAULT_DIGEST_TIME": "09:00",
