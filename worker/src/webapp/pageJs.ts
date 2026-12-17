@@ -1,4 +1,4 @@
-/** Telegram Mini App runtime controller (initData auth, API sync, haptics, 1s focus tick). */
+/** Telegram Mini App runtime controller (single screen: daily baseline + today's tasks). */
 export const WEBAPP_JS_APP = `
 var tg = window.Telegram && window.Telegram.WebApp;
 if (tg && typeof tg.ready === "function") tg.ready();
@@ -10,7 +10,7 @@ var focusSyncBusy = false;
 var lastFocusSyncAt = 0;
 
 var state = {
-  tab: "today",
+  addAsDaily: false,
   focusMins: 25,
   data: null,
   busy: false
@@ -68,11 +68,6 @@ var actions = {
     haptic("light");
     render();
   },
-  setTab: function (tab) {
-    state.tab = tab;
-    haptic("light");
-    render();
-  },
   toggleTask: function (id) {
     haptic("light");
     runMutation(function () { return api("/api/tasks/" + id + "/toggle", "POST"); });
@@ -104,55 +99,78 @@ var actions = {
   }
 };
 
+function syncAddBarControls() {
+  var inp = document.getElementById("addInput");
+  var timeEl = document.getElementById("addTime");
+  var dailyEl = document.getElementById("dailyToggle");
+  if (inp) inp.placeholder = state.addAsDaily ? "+ Ежедневная задача" : "+ Задача на сегодня";
+  if (timeEl) timeEl.hidden = state.addAsDaily;
+  if (dailyEl) {
+    dailyEl.className = "daily-btn" + (state.addAsDaily ? " active" : "");
+    dailyEl.setAttribute("aria-pressed", state.addAsDaily ? "true" : "false");
+  }
+}
+
 function ensureAddBar() {
-  var existing = document.getElementById("addBar");
-  var ph = state.tab === "today" ? "+ Быстро добавить задачу" : "+ Новая ежедневная привычка";
-  if (existing) {
-    var inp = document.getElementById("addInput");
-    var timeEl = document.getElementById("addTime");
-    if (inp) inp.placeholder = ph;
-    if (timeEl) timeEl.hidden = state.tab !== "today";
+  if (document.getElementById("addBar")) {
+    syncAddBarControls();
     return;
   }
   var bar = el("div", "add-bar");
   bar.id = "addBar";
   var form = el("form", "add-form");
+
+  var dailyBtn = el("button", "daily-btn", "↻");
+  dailyBtn.id = "dailyToggle";
+  dailyBtn.type = "button";
+  dailyBtn.title = "Добавить как ежедневную";
+  dailyBtn.setAttribute("aria-label", "Ежедневная задача");
+  dailyBtn.addEventListener("click", function () {
+    state.addAsDaily = !state.addAsDaily;
+    haptic("light");
+    syncAddBarControls();
+  });
+
   var input = el("input", "add-input");
   input.id = "addInput";
   input.type = "text";
-  input.placeholder = ph;
   input.maxLength = 180;
+
   var timeInput = el("input", "add-time");
   timeInput.id = "addTime";
   timeInput.type = "time";
-  timeInput.hidden = state.tab !== "today";
   timeInput.setAttribute("aria-label", "Время задачи");
+
   var btn = el("button", "add-btn", "+");
   btn.type = "submit";
   btn.setAttribute("aria-label", "Добавить");
+
+  form.appendChild(dailyBtn);
   form.appendChild(input);
   form.appendChild(timeInput);
   form.appendChild(btn);
+
   form.addEventListener("submit", function (e) {
     e.preventDefault();
     var text = input.value.trim();
     if (!text || state.busy) return;
     var dueTime = timeInput.value.trim();
     haptic("light");
-    if (state.tab === "today") {
+    if (state.addAsDaily) {
+      runMutation(function () { return api("/api/habits", "POST", { title: text }); }, undefined, function () {
+        input.value = "";
+      });
+    } else {
       var payload = dueTime ? { title: text, dueTime: dueTime } : { title: text };
       runMutation(function () { return api("/api/tasks", "POST", payload); }, undefined, function () {
         input.value = "";
         timeInput.value = "";
       });
-    } else {
-      runMutation(function () { return api("/api/habits", "POST", { title: text }); }, undefined, function () {
-        input.value = "";
-      });
     }
   });
   bar.appendChild(form);
   document.body.appendChild(bar);
+  syncAddBarControls();
 }
 
 function render() {
@@ -162,8 +180,8 @@ function render() {
     return;
   }
   renderHeader(rootEl, state, actions);
-  if (state.tab === "today") renderTodayView(rootEl, state, actions);
-  else renderHabitsView(rootEl, state, actions);
+  renderDailySection(rootEl, state, actions);
+  renderTodaySection(rootEl, state, actions);
   ensureAddBar();
 }
 

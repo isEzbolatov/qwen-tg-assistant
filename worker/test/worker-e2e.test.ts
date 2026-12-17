@@ -68,6 +68,9 @@ describe("Stage 06b: Worker E2E", () => {
     expect(appRes.headers.get("Content-Security-Policy")).toContain("frame-ancestors");
     const appHtml = await appRes.text();
     expect(appHtml).toContain("https://telegram.org/js/telegram-web-app.js");
+    expect(appHtml).toContain("Ежедневные");
+    expect(appHtml).toContain("На сегодня");
+    expect(appHtml).not.toContain("Привычки");
     expect(appHtml).not.toContain("innerHTML");
     expect((await worker.fetch(new Request("https://bot.example.com/app", { method: "POST" }), TEST_ENV, ctx)).status).toBe(405);
     expect((await worker.fetch(new Request("https://bot.example.com/api/dashboard"), TEST_ENV, ctx)).status).toBe(401);

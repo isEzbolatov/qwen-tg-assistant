@@ -1,4 +1,4 @@
-/** Strict DOM-only (no innerHTML) view builders for the Telegram Mini App. */
+/** Strict DOM-only (no innerHTML) single-screen view builders for the Telegram Mini App. */
 export const WEBAPP_JS_VIEWS = `
 function el(tag, cls, text) {
   var node = document.createElement(tag);
@@ -29,12 +29,16 @@ function formatCountdown(endsAtIso) {
 }
 
 function renderHeader(root, state, actions) {
+  var habits = state.data.habits || [];
   var tasks = state.data.tasks || [];
   var doneCount = 0;
-  for (var i = 0; i < tasks.length; i++) {
-    if (tasks[i].status === "done") doneCount++;
+  for (var i = 0; i < habits.length; i++) {
+    if (habits[i].doneToday) doneCount++;
   }
-  var total = tasks.length;
+  for (var j = 0; j < tasks.length; j++) {
+    if (tasks[j].status === "done") doneCount++;
+  }
+  var total = habits.length + tasks.length;
   var pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
 
   var hdr = el("div", "hdr");
@@ -72,20 +76,55 @@ function renderHeader(root, state, actions) {
     fbar.appendChild(right);
     root.appendChild(fbar);
   }
-
-  var tabs = el("div", "tabs");
-  var bToday = el("button", "tab-btn" + (state.tab === "today" ? " active" : ""), "Сегодня");
-  bToday.type = "button";
-  bToday.addEventListener("click", function () { actions.setTab("today"); });
-  var bHabits = el("button", "tab-btn" + (state.tab === "habits" ? " active" : ""), "Привычки");
-  bHabits.type = "button";
-  bHabits.addEventListener("click", function () { actions.setTab("habits"); });
-  tabs.appendChild(bToday);
-  tabs.appendChild(bHabits);
-  root.appendChild(tabs);
 }
 
-function renderTodayView(root, state, actions) {
+function renderSectionHeader(root, title, done, total) {
+  var sh = el("div", "sec-hdr");
+  sh.appendChild(el("span", "", title));
+  if (total > 0) sh.appendChild(el("span", "", done + "/" + total));
+  root.appendChild(sh);
+}
+
+function renderDailySection(root, state, actions) {
+  var habits = state.data.habits || [];
+  var done = 0;
+  for (var i = 0; i < habits.length; i++) {
+    if (habits[i].doneToday) done++;
+  }
+  renderSectionHeader(root, "Ежедневные", done, habits.length);
+
+  var group = el("div", "group");
+  if (habits.length === 0) {
+    group.appendChild(el("div", "empty", "Добавь постоянные дела дня через кнопку «↻» внизу"));
+    root.appendChild(group);
+    return;
+  }
+
+  for (var j = 0; j < habits.length; j++) {
+    (function (habit) {
+      var row = el("div", "row");
+      var mainBtn = el("button", "row-main");
+      mainBtn.type = "button";
+      mainBtn.addEventListener("click", function () { actions.toggleHabit(habit.id); });
+      mainBtn.appendChild(el("span", "chk" + (habit.doneToday ? " done" : ""), habit.doneToday ? "✓" : ""));
+      mainBtn.appendChild(el("div", "row-title" + (habit.doneToday ? " done" : ""), habit.title));
+      row.appendChild(mainBtn);
+
+      var acts = el("div", "row-actions");
+      if (habit.streak > 0) acts.appendChild(el("span", "streak-badge", "🔥 " + habit.streak));
+      var del = el("button", "del-btn", "×");
+      del.type = "button";
+      del.setAttribute("aria-label", "Удалить ежедневную задачу");
+      del.addEventListener("click", function () { actions.deleteHabit(habit.id); });
+      acts.appendChild(del);
+      row.appendChild(acts);
+      group.appendChild(row);
+    })(habits[j]);
+  }
+  root.appendChild(group);
+}
+
+function renderTodaySection(root, state, actions) {
   if (state.data.overdueCount > 0) {
     var banner = el("div", "roll-bar");
     banner.appendChild(el("span", "", "Со вчера осталось дел: " + state.data.overdueCount));
@@ -96,16 +135,22 @@ function renderTodayView(root, state, actions) {
     root.appendChild(banner);
   }
 
-  var group = el("div", "group");
   var tasks = state.data.tasks || [];
+  var done = 0;
+  for (var i = 0; i < tasks.length; i++) {
+    if (tasks[i].status === "done") done++;
+  }
+  renderSectionHeader(root, "На сегодня", done, tasks.length);
+
+  var group = el("div", "group");
   if (tasks.length === 0) {
-    group.appendChild(el("div", "empty", "Задач на сегодня пока нет. Добавь ниже или скажи боту голосом."));
+    group.appendChild(el("div", "empty", "Добавь задачу ниже или скажи боту голосом"));
     root.appendChild(group);
     return;
   }
 
   var activeFocus = state.data.activeFocus;
-  for (var i = 0; i < tasks.length; i++) {
+  for (var j = 0; j < tasks.length; j++) {
     (function (task) {
       var isDone = task.status === "done";
       var row = el("div", "row");
@@ -151,40 +196,7 @@ function renderTodayView(root, state, actions) {
       acts.appendChild(del);
       row.appendChild(acts);
       group.appendChild(row);
-    })(tasks[i]);
-  }
-  root.appendChild(group);
-}
-
-function renderHabitsView(root, state, actions) {
-  var group = el("div", "group");
-  var habits = state.data.habits || [];
-  if (habits.length === 0) {
-    group.appendChild(el("div", "empty", "Ежедневных привычек пока нет. Добавь первую в строке внизу."));
-    root.appendChild(group);
-    return;
-  }
-
-  for (var i = 0; i < habits.length; i++) {
-    (function (habit) {
-      var row = el("div", "row");
-      var mainBtn = el("button", "row-main");
-      mainBtn.type = "button";
-      mainBtn.addEventListener("click", function () { actions.toggleHabit(habit.id); });
-      mainBtn.appendChild(el("span", "chk" + (habit.doneToday ? " done" : ""), habit.doneToday ? "✓" : ""));
-      mainBtn.appendChild(el("div", "row-title" + (habit.doneToday ? " done" : ""), habit.title));
-      row.appendChild(mainBtn);
-
-      var acts = el("div", "row-actions");
-      acts.appendChild(el("span", "streak-badge", "🔥 " + habit.streak));
-      var del = el("button", "del-btn", "×");
-      del.type = "button";
-      del.setAttribute("aria-label", "Удалить привычку");
-      del.addEventListener("click", function () { actions.deleteHabit(habit.id); });
-      acts.appendChild(del);
-      row.appendChild(acts);
-      group.appendChild(row);
-    })(habits[i]);
+    })(tasks[j]);
   }
   root.appendChild(group);
 }

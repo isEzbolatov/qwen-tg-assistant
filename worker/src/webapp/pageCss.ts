@@ -41,18 +41,14 @@ body {
 }
 .focus-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .focus-timer { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--btn); flex-shrink: 0; }
-.tabs {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
-  padding: 3px; border-radius: 12px; background: var(--sec-bg); margin-bottom: 12px;
+.sec-hdr {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--hint); margin: 12px 4px 6px;
 }
-.tab-btn {
-  border: 0; border-radius: 9px; padding: 8px 10px; font-size: 13px; font-weight: 600;
-  background: transparent; color: var(--hint); cursor: pointer; transition: background 0.15s;
-}
-.tab-btn.active { background: var(--btn); color: var(--btn-text); }
 .roll-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  margin-bottom: 12px; padding: 10px 12px; border-radius: 12px; background: var(--sec-bg);
+  margin: 12px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--sec-bg);
 }
 .roll-btn {
   border: 0; border-radius: 9px; padding: 6px 12px; font-size: 12px; font-weight: 600;
@@ -96,6 +92,12 @@ body {
   background: var(--bg); border-top: 1px solid var(--sep); padding: 10px 14px;
 }
 .add-form { max-width: 520px; margin: 0 auto; display: flex; gap: 8px; align-items: center; }
+.daily-btn {
+  border: 1px solid var(--sep); border-radius: 20px; padding: 9px 11px;
+  font-size: 13px; font-weight: 600; background: var(--sec-bg); color: var(--hint);
+  cursor: pointer; flex-shrink: 0; transition: background 0.15s, color 0.15s;
+}
+.daily-btn.active { background: var(--btn); color: var(--btn-text); border-color: var(--btn); }
 .add-input {
   flex: 1; min-width: 0; border: 1px solid var(--sep); border-radius: 20px;
   padding: 10px 14px; background: var(--sec-bg); color: var(--text); font-size: 14px; outline: none;
