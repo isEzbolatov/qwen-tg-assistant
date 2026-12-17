@@ -53,9 +53,33 @@ export interface HabitWithStatus {
   readonly id: number;
   readonly userId: number;
   readonly title: string;
+  readonly unit: string | null;
+  readonly defaultValue: number;
+  readonly todayValue: number;
   readonly doneToday: boolean;
   readonly streak: number;
   readonly createdAt: string;
+}
+
+export interface HabitYearlySummary {
+  readonly id: number;
+  readonly title: string;
+  readonly unit: string | null;
+  readonly yearlyTotal: number;
+  readonly streak: number;
+}
+
+export interface YearlySummarySnapshot {
+  readonly year: number;
+  readonly todayDate: string;
+  readonly items: readonly HabitYearlySummary[];
+}
+
+export interface LogHabitResult {
+  readonly found: boolean;
+  readonly doneToday: boolean;
+  readonly todayValue: number;
+  readonly streak: number;
 }
 
 export interface TodayTasksSnapshot {
@@ -138,5 +162,7 @@ export interface Storage {
   addHabit(userId: number, title: string, nowIso?: string): Promise<number>;
   listHabitsForDate(userId: number, todayDate: string): Promise<HabitWithStatus[]>;
   toggleHabit(userId: number, habitId: number, todayDate: string, nowIso?: string): Promise<ToggleHabitResult>;
+  logHabitValue(userId: number, habitId: number, todayDate: string, value: number, nowIso?: string): Promise<LogHabitResult>;
+  getYearlyHabitSummary(userId: number, year: number, todayDate: string): Promise<YearlySummarySnapshot>;
   deleteHabit(userId: number, habitId: number): Promise<boolean>;
 }

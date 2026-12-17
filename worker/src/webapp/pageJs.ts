@@ -1,4 +1,4 @@
-/** Telegram Mini App runtime controller (single screen: daily baseline + today's tasks). */
+/** Telegram Mini App runtime controller (plan screen, Quran stepper, yearly totals). */
 export const WEBAPP_JS_APP = `
 var tg = window.Telegram && window.Telegram.WebApp;
 if (tg && typeof tg.ready === "function") tg.ready();
@@ -6,13 +6,14 @@ if (tg && typeof tg.ready === "function") tg.ready();
 var rootEl = document.getElementById("app");
 var toastEl = document.getElementById("toast");
 var toastTimer = null;
-var focusSyncBusy = false;
-var lastFocusSyncAt = 0;
 
 var state = {
+  view: "plan",
   addAsDaily: false,
-  focusMins: 25,
   data: null,
+  draftValues: {},
+  yearlyYear: new Date().getFullYear(),
+  yearlyData: null,
   busy: false
 };
 
@@ -51,7 +52,7 @@ function runMutation(fn, okToast, onDone) {
   state.busy = true;
   Promise.resolve().then(fn).then(function (next) {
     if (next && next.tasks) state.data = next;
-    else if (next && "activeFocus" in next && state.data) state.data.activeFocus = next.activeFocus;
+    state.yearlyData = null;
     if (onDone) onDone();
     if (okToast) showToast(okToast);
     render();
@@ -62,11 +63,35 @@ function runMutation(fn, okToast, onDone) {
   });
 }
 
+function loadYearly(year) {
+  api("/api/yearly?year=" + year, "GET").then(function (res) {
+    if (state.yearlyYear !== year) return;
+    state.yearlyData = res;
+    if (state.view === "yearly") render();
+  }).catch(function (err) {
+    showToast(err && err.message ? err.message : "Не удалось загрузить итоги года");
+  });
+}
+
 var actions = {
-  cycleFocusMins: function () {
-    state.focusMins = state.focusMins === 25 ? 50 : 25;
+  setView: function (v) {
+    if (state.view === v) return;
+    state.view = v;
+    haptic("light");
+    if (v === "yearly") {
+      state.yearlyData = null;
+      loadYearly(state.yearlyYear);
+    }
+    render();
+  },
+  changeYear: function (delta) {
+    var next = Math.max(2000, Math.min(2100, state.yearlyYear + delta));
+    if (next === state.yearlyYear) return;
+    state.yearlyYear = next;
+    state.yearlyData = null;
     haptic("light");
     render();
+    loadYearly(next);
   },
   toggleTask: function (id) {
     haptic("light");
@@ -80,29 +105,46 @@ var actions = {
     haptic("medium");
     runMutation(function () { return api("/api/tasks/rollover", "POST"); }, "Задачи перенесены");
   },
-  toggleHabit: function (id) {
+  toggleHabit: function (habit) {
     haptic("light");
-    runMutation(function () { return api("/api/habits/" + id + "/toggle", "POST"); });
+    if (habit.unit) {
+      var val = habit.doneToday ? 0 : (state.draftValues[habit.id] || habit.defaultValue || 1);
+      runMutation(function () {
+        return api("/api/habits/" + habit.id + "/log", "POST", { value: val });
+      }, undefined, function () {
+        delete state.draftValues[habit.id];
+      });
+      return;
+    }
+    runMutation(function () { return api("/api/habits/" + habit.id + "/toggle", "POST"); });
+  },
+  stepHabit: function (habit, delta) {
+    haptic("light");
+    if (!habit.doneToday) {
+      var cur = state.draftValues[habit.id] || habit.defaultValue || 1;
+      state.draftValues[habit.id] = Math.max(1, Math.min(10000, cur + delta));
+      render();
+      return;
+    }
+    var next = Math.max(0, Math.min(10000, habit.todayValue + delta));
+    runMutation(function () {
+      return api("/api/habits/" + habit.id + "/log", "POST", { value: next });
+    }, undefined, function () {
+      delete state.draftValues[habit.id];
+    });
   },
   deleteHabit: function (id) {
     haptic("medium");
     runMutation(function () { return api("/api/habits/" + id, "DELETE"); });
-  },
-  startFocus: function (taskId) {
-    haptic("medium");
-    var mins = state.focusMins;
-    runMutation(function () { return api("/api/focus", "POST", { taskId: taskId, minutes: mins }); }, "Фокус запущен на " + mins + "м");
-  },
-  cancelFocus: function () {
-    haptic("light");
-    runMutation(function () { return api("/api/focus", "DELETE"); }, "Фокус остановлен");
   }
 };
 
 function syncAddBarControls() {
+  var bar = document.getElementById("addBar");
   var inp = document.getElementById("addInput");
   var timeEl = document.getElementById("addTime");
   var dailyEl = document.getElementById("dailyToggle");
+  if (bar) bar.hidden = state.view !== "plan";
   if (inp) inp.placeholder = state.addAsDaily ? "+ Ежедневная задача" : "+ Задача на сегодня";
   if (timeEl) timeEl.hidden = state.addAsDaily;
   if (dailyEl) {
@@ -180,8 +222,11 @@ function render() {
     return;
   }
   renderHeader(rootEl, state, actions);
-  renderDailySection(rootEl, state, actions);
-  renderTodaySection(rootEl, state, actions);
+  if (state.view === "yearly") renderYearlyView(rootEl, state, actions);
+  else {
+    renderDailySection(rootEl, state, actions);
+    renderTodaySection(rootEl, state, actions);
+  }
   ensureAddBar();
 }
 
@@ -191,30 +236,11 @@ if (!tg || !tg.initData) {
   render();
   api("/api/dashboard", "GET").then(function (d) {
     state.data = d;
+    if (d && d.todayDate) state.yearlyYear = Number(String(d.todayDate).slice(0, 4)) || state.yearlyYear;
     render();
   }).catch(function (err) {
     rootEl.textContent = "";
     rootEl.appendChild(el("div", "empty", err && err.message ? err.message : "Не удалось загрузить данные."));
   });
-
-  setInterval(function () {
-    if (!state.data || !state.data.activeFocus) return;
-    var cd = formatCountdown(state.data.activeFocus.endsAtIso);
-    var clockEl = document.getElementById("activeFocusClock");
-    if (clockEl) clockEl.textContent = cd.label;
-    var pillEl = document.querySelector("[data-focus-pill='1']");
-    if (pillEl) pillEl.textContent = cd.label;
-    var nowMs = Date.now();
-    if (cd.sec === 0 && !focusSyncBusy && nowMs - lastFocusSyncAt >= 5000) {
-      focusSyncBusy = true;
-      lastFocusSyncAt = nowMs;
-      api("/api/dashboard", "GET").then(function (d) {
-        state.data = d;
-        render();
-      }).catch(function () {}).finally(function () {
-        focusSyncBusy = false;
-      });
-    }
-  }, 1000);
 }
 `.trim();

@@ -1,14 +1,6 @@
 import type { AppConfig } from "../config/env";
 import type { SchedulerService } from "../services/scheduler";
 import { VALID_TASK_PRIORITIES, type Storage, type TaskPriority } from "../storage/models";
-import {
-  cancelFocusIfTask,
-  cancelFocusTimer,
-  FocusNotFoundError,
-  FocusValidationError,
-  getActiveFocus,
-  startFocusTimer,
-} from "./focus";
 import { verifyTelegramInitData, WebAppAuthError } from "./initDataAuth";
 
 export interface WebAppApiDeps {
@@ -31,7 +23,9 @@ const MAX_API_BODY_BYTES = 16 * 1024;
 const TASK_TOGGLE_RE = /^\/api\/tasks\/(\d+)\/toggle$/;
 const TASK_ID_RE = /^\/api\/tasks\/(\d+)$/;
 const HABIT_TOGGLE_RE = /^\/api\/habits\/(\d+)\/toggle$/;
+const HABIT_LOG_RE = /^\/api\/habits\/(\d+)\/log$/;
 const HABIT_ID_RE = /^\/api\/habits\/(\d+)$/;
+const YEAR_RE = /^\d{4}$/;
 const UTF8 = new TextEncoder();
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -88,10 +82,9 @@ async function buildDashboardPayload(userId: number, deps: WebAppApiDeps) {
     deps.scheduler.getTimezone(userId),
     deps.scheduler.getTodayLocalDate(userId),
   ]);
-  const [snapshot, habits, activeFocus] = await Promise.all([
+  const [snapshot, habits] = await Promise.all([
     deps.storage.getTodayTasksSnapshot(userId, todayDate),
     deps.storage.listHabitsForDate(userId, todayDate),
-    getActiveFocus(deps.storage, userId),
   ]);
   return {
     todayDate: snapshot.todayDate,
@@ -99,7 +92,6 @@ async function buildDashboardPayload(userId: number, deps: WebAppApiDeps) {
     tasks: snapshot.tasks,
     overdueCount: snapshot.overdueCount,
     habits,
-    activeFocus,
   };
 }
 
@@ -113,12 +105,25 @@ export async function handleWebAppApi(request: Request, deps: WebAppApiDeps): Pr
     }
 
     const { userId } = await verifyTelegramInitData(match[1], deps.config.telegramBotToken, deps.config.allowedUserIds);
-    const { pathname } = new URL(request.url);
+    const reqUrl = new URL(request.url);
+    const { pathname } = reqUrl;
     const method = request.method.toUpperCase();
 
     if (pathname === "/api/dashboard") {
       if (method !== "GET") throw new ApiHttpError(405, "Method Not Allowed");
       return jsonResp(await buildDashboardPayload(userId, deps), 200);
+    }
+
+    if (pathname === "/api/yearly") {
+      if (method !== "GET") throw new ApiHttpError(405, "Method Not Allowed");
+      const todayDate = await deps.scheduler.getTodayLocalDate(userId);
+      const rawYear = reqUrl.searchParams.get("year");
+      let year = Number(todayDate.slice(0, 4));
+      if (rawYear !== null) {
+        if (!YEAR_RE.test(rawYear)) throw new ApiHttpError(400, "Некорректный год (ожидается YYYY).");
+        year = Number(rawYear);
+      }
+      return jsonResp(await deps.storage.getYearlyHabitSummary(userId, year, todayDate), 200);
     }
 
     if (pathname === "/api/tasks") {
@@ -158,7 +163,6 @@ export async function handleWebAppApi(request: Request, deps: WebAppApiDeps): Pr
       const todayDate = await deps.scheduler.getTodayLocalDate(userId);
       const toggled = await deps.storage.toggleTask(userId, id, todayDate);
       if (!toggled.found) throw new ApiHttpError(404, "Задача не найдена.");
-      if (toggled.status === "done") await cancelFocusIfTask(deps.storage, userId, id);
       return jsonResp(await buildDashboardPayload(userId, deps), 200);
     }
 
@@ -168,7 +172,6 @@ export async function handleWebAppApi(request: Request, deps: WebAppApiDeps): Pr
       const id = parsePositiveId(taskIdMatch[1]!);
       const deleted = await deps.storage.deleteTask(userId, id);
       if (!deleted) throw new ApiHttpError(404, "Задача не найдена.");
-      await cancelFocusIfTask(deps.storage, userId, id);
       return jsonResp(await buildDashboardPayload(userId, deps), 200);
     }
 
@@ -178,6 +181,20 @@ export async function handleWebAppApi(request: Request, deps: WebAppApiDeps): Pr
       if (typeof body.title !== "string") throw new ApiHttpError(400, "Поле title обязательно.");
       await deps.storage.addHabit(userId, body.title);
       return jsonResp(await buildDashboardPayload(userId, deps), 201);
+    }
+
+    const habitLogMatch = HABIT_LOG_RE.exec(pathname);
+    if (habitLogMatch) {
+      if (method !== "POST") throw new ApiHttpError(405, "Method Not Allowed");
+      const id = parsePositiveId(habitLogMatch[1]!);
+      const body = await readJsonBody(request);
+      if (typeof body.value !== "number" || !Number.isInteger(body.value) || body.value < 0 || body.value > 10_000) {
+        throw new ApiHttpError(400, "Поле value должно быть целым числом от 0 до 10000.");
+      }
+      const todayDate = await deps.scheduler.getTodayLocalDate(userId);
+      const logged = await deps.storage.logHabitValue(userId, id, todayDate, body.value);
+      if (!logged.found) throw new ApiHttpError(404, "Ежедневная задача не найдена.");
+      return jsonResp(await buildDashboardPayload(userId, deps), 200);
     }
 
     const habitToggleMatch = HABIT_TOGGLE_RE.exec(pathname);
@@ -199,28 +216,10 @@ export async function handleWebAppApi(request: Request, deps: WebAppApiDeps): Pr
       return jsonResp(await buildDashboardPayload(userId, deps), 200);
     }
 
-    if (pathname === "/api/focus") {
-      if (method === "POST") {
-        const body = await readJsonBody(request);
-        if (typeof body.taskId !== "number" || typeof body.minutes !== "number") {
-          throw new ApiHttpError(400, "Нужны числовые поля taskId и minutes (25 или 50).");
-        }
-        const activeFocus = await startFocusTimer(deps.storage, userId, body.taskId, body.minutes);
-        return jsonResp({ activeFocus }, 200);
-      }
-      if (method === "DELETE") {
-        await cancelFocusTimer(deps.storage, userId);
-        return jsonResp({ activeFocus: null }, 200);
-      }
-      throw new ApiHttpError(405, "Method Not Allowed");
-    }
-
     throw new ApiHttpError(404, "Not Found");
   } catch (err) {
     if (err instanceof WebAppAuthError) return jsonResp({ error: err.message }, err.status);
     if (err instanceof ApiHttpError) return jsonResp({ error: err.message }, err.status);
-    if (err instanceof FocusValidationError) return jsonResp({ error: err.message }, 400);
-    if (err instanceof FocusNotFoundError) return jsonResp({ error: err.message }, 404);
     const valMsg = isExpectedValidationError(err);
     if (valMsg) return jsonResp({ error: valMsg }, 400);
     console.error(JSON.stringify({ event: "webapp_api_error", detail: err instanceof Error ? err.name : "Error" }));

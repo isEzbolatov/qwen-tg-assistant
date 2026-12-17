@@ -223,4 +223,54 @@ describe("Stage 01b: D1Storage", () => {
     const leftoverLogs = await env.DB.prepare("SELECT COUNT(*) AS cnt FROM habit_logs WHERE habit_id = ?").bind(h1).first<{ cnt: number }>();
     expect(leftoverLogs?.cnt).toBe(0);
   });
+
+  it("logs numeric daily values (0004 migration) and computes isolated yearly summaries", async () => {
+    await env.DB
+      .prepare("INSERT INTO habits (user_id, title, unit, default_value, active, created_at) VALUES (?, ?, ?, ?, 1, ?)")
+      .bind(1, "Читать минимум 1 страницу Корана", "стр.", 1, "2026-01-01T00:00:00Z")
+      .run();
+    const row = await env.DB.prepare("SELECT id FROM habits WHERE user_id = 1").first<{ id: number }>();
+    const quranId = row!.id;
+    const regularId = await storage.addHabit(1, "Зарядка");
+    await env.DB
+      .prepare("INSERT INTO habits (user_id, title, unit, default_value, active, created_at) VALUES (?, ?, ?, ?, 1, ?)")
+      .bind(2, "Чужая норма", "стр.", 1, "2026-01-01T00:00:00Z")
+      .run();
+
+    await expect(storage.logHabitValue(1, quranId, "2026-12-17", -1)).rejects.toThrow(/Некорректное значение/);
+    await expect(storage.logHabitValue(1, quranId, "2026-12-17", 10_001)).rejects.toThrow(/Некорректное значение/);
+    await expect(storage.logHabitValue(1, quranId, "2026-12-17", 1.5)).rejects.toThrow(/Некорректное значение/);
+    expect(await storage.logHabitValue(2, quranId, "2026-12-17", 5)).toMatchObject({ found: false });
+
+    await storage.logHabitValue(1, quranId, "2025-12-31", 10);
+    await storage.logHabitValue(1, quranId, "2026-12-16", 3);
+    const resToday = await storage.logHabitValue(1, quranId, "2026-12-17", 5);
+    expect(resToday).toEqual({ found: true, doneToday: true, todayValue: 5, streak: 2 });
+
+    const updated = await storage.logHabitValue(1, quranId, "2026-12-17", 7);
+    expect(updated).toEqual({ found: true, doneToday: true, todayValue: 7, streak: 2 });
+
+    await storage.toggleHabit(1, regularId, "2026-12-17");
+
+    const list17 = await storage.listHabitsForDate(1, "2026-12-17");
+    expect(list17.find((h) => h.id === quranId)).toMatchObject({ unit: "стр.", defaultValue: 1, todayValue: 7, doneToday: true });
+    expect(list17.find((h) => h.id === regularId)).toMatchObject({ unit: null, defaultValue: 1, todayValue: 1, doneToday: true });
+
+    const y2026 = await storage.getYearlyHabitSummary(1, 2026, "2026-12-17");
+    expect(y2026).toEqual({
+      year: 2026,
+      todayDate: "2026-12-17",
+      items: [
+        { id: quranId, title: "Читать минимум 1 страницу Корана", unit: "стр.", yearlyTotal: 10, streak: 2 },
+        { id: regularId, title: "Зарядка", unit: null, yearlyTotal: 1, streak: 1 },
+      ],
+    });
+    const y2025 = await storage.getYearlyHabitSummary(1, 2025, "2026-12-17");
+    expect(y2025.items.find((i) => i.id === quranId)?.yearlyTotal).toBe(10);
+
+    // Value = 0 unchecks today cleanly
+    const cleared = await storage.logHabitValue(1, quranId, "2026-12-17", 0);
+    expect(cleared).toEqual({ found: true, doneToday: false, todayValue: 0, streak: 1 });
+    expect((await storage.getYearlyHabitSummary(1, 2026, "2026-12-17")).items[0]?.yearlyTotal).toBe(3);
+  });
 });

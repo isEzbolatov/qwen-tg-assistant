@@ -1,9 +1,8 @@
-import { applyD1Migrations, createExecutionContext, createScheduledController } from "cloudflare:test";
+import { applyD1Migrations, createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadAppConfig, type RuntimeEnv } from "../src/config/env";
+import type { RuntimeEnv } from "../src/config/env";
 import worker from "../src/index";
-import { SchedulerService } from "../src/services/scheduler";
 import { D1Storage } from "../src/storage/d1";
 import { verifyTelegramInitData } from "../src/webapp/initDataAuth";
 
@@ -147,60 +146,43 @@ describe("Stage 03: Mini App HMAC auth, focus timer, and /api/*", () => {
     expect((await apiReq(`/api/tasks/${taskId}`, { method: "DELETE" })).status).toBe(404);
   });
 
-  it("manages focus timers (25/50m), cancels on replace/complete/delete, and delivers Cron ping", async () => {
-    const fakeLlm = { async chat() { return { text: "", toolCalls: [], provider: "groq" as const, model: "m" }; }, async transcribe() { return ""; } };
-    const today = await new SchedulerService(storage, fakeLlm, loadAppConfig(TEST_ENV)).getTodayLocalDate(101);
-    const t1 = await storage.addTask(101, "Написать отчёт", { dueDate: today });
-    const t2 = await storage.addTask(101, "Проверить пуш", { dueDate: today });
+  it("logs countable daily habit values via /api/habits/:id/log, serves /api/yearly, and removes /api/focus", async () => {
+    await env.DB
+      .prepare("INSERT INTO habits (user_id, title, unit, default_value, active, created_at) VALUES (?, ?, ?, ?, 1, ?)")
+      .bind(101, "Читать минимум 1 страницу Корана", "стр.", 1, "2026-01-01T00:00:00Z")
+      .run();
+    const row = await env.DB.prepare("SELECT id FROM habits WHERE user_id = 101").first<{ id: number }>();
+    const quranId = row!.id;
 
-    expect((await apiReq("/api/focus", { method: "POST", body: { taskId: t1, minutes: 15 } })).status).toBe(400);
-    expect((await apiReq("/api/focus", { method: "POST", body: { taskId: 99999, minutes: 25 } })).status).toBe(404);
+    // Legacy /api/focus routes removed -> 404
+    expect((await apiReq("/api/focus", { method: "POST", body: { taskId: 1, minutes: 25 } })).status).toBe(404);
+    expect((await apiReq("/api/focus", { method: "DELETE" })).status).toBe(404);
 
-    // Start 25m focus on t1, then replace with 50m on t2 -> prior reminder deleted
-    const f1 = await apiReq("/api/focus", { method: "POST", body: { taskId: t1, minutes: 25 } });
-    expect(f1.status).toBe(200);
-    expect((await storage.listReminders(101))).toHaveLength(1);
+    // Validation bounds & missing habit
+    expect((await apiReq(`/api/habits/${quranId}/log`, { method: "POST", body: { value: -1 } })).status).toBe(400);
+    expect((await apiReq(`/api/habits/${quranId}/log`, { method: "POST", body: { value: 1.5 } })).status).toBe(400);
+    expect((await apiReq(`/api/habits/${quranId}/log`, { method: "POST", body: { value: 10_001 } })).status).toBe(400);
+    expect((await apiReq("/api/habits/99999/log", { method: "POST", body: { value: 3 } })).status).toBe(404);
 
-    const f2 = await apiReq("/api/focus", { method: "POST", body: { taskId: t2, minutes: 50 } });
-    expect(f2.status).toBe(200);
-    const rems = await storage.listReminders(101);
-    expect(rems).toHaveLength(1);
-    expect(rems[0]?.text).toContain("50 мин");
-    expect(rems[0]?.text).toContain("Проверить пуш");
+    const logRes = await apiReq(`/api/habits/${quranId}/log`, { method: "POST", body: { value: 4 } });
+    expect(logRes.status).toBe(200);
+    const dash = (await logRes.json()) as { habits: Array<{ todayValue: number; unit: string | null; doneToday: boolean }>; activeFocus?: unknown };
+    expect(dash.activeFocus).toBeUndefined();
+    expect(dash.habits[0]).toMatchObject({ unit: "стр.", todayValue: 4, doneToday: true });
 
-    // Toggling focused task to done clears activeFocus & deletes reminder
-    await apiReq(`/api/tasks/${t2}/toggle`, { method: "POST" });
-    const dashAfterDone = (await (await apiReq("/api/dashboard")).json()) as { activeFocus: unknown };
-    expect(dashAfterDone.activeFocus).toBeNull();
-    expect(await storage.listReminders(101)).toHaveLength(0);
+    // Yearly endpoint validation & output
+    expect((await apiReq("/api/yearly?year=0x7ea")).status).toBe(400);
+    expect((await apiReq("/api/yearly?year=1999")).status).toBe(400);
 
-    // Deleting focused task clears activeFocus & deletes reminder; Cron fires expired focus reminder
-    await apiReq(`/api/tasks/${t2}/toggle`, { method: "POST" });
-    await apiReq("/api/focus", { method: "POST", body: { taskId: t2, minutes: 25 } });
-    await apiReq(`/api/tasks/${t2}`, { method: "DELETE" });
-    expect(await storage.listReminders(101)).toHaveLength(0);
+    const curYear = new Date().getUTCFullYear();
+    const yRes = await apiReq(`/api/yearly?year=${curYear}`);
+    expect(yRes.status).toBe(200);
+    const yJson = (await yRes.json()) as { year: number; items: Array<{ id: number; yearlyTotal: number; unit: string | null }> };
+    expect(yJson.year).toBe(curYear);
+    expect(yJson.items[0]).toMatchObject({ id: quranId, unit: "стр.", yearlyTotal: 4 });
 
-    // Explicit DELETE /api/focus cancels active timer & deletes reminder
-    await apiReq("/api/focus", { method: "POST", body: { taskId: t1, minutes: 25 } });
-    const fDel = await apiReq("/api/focus", { method: "DELETE" });
-    expect(fDel.status).toBe(200);
-    expect(await fDel.json()).toEqual({ activeFocus: null });
-    expect(await storage.listReminders(101)).toHaveLength(0);
-
-    // Verify Cron delivery on an expired focus reminder
-    const pastEnd = new Date(Date.now() - 10_000).toISOString();
-    await storage.addReminder(101, "🎯 Фокус (25 мин) завершён: Написать отчёт.", pastEnd, null);
-    await storage.setSetting(101, "checkins_enabled", "0");
-    const sent: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/sendMessage")) {
-        sent.push((JSON.parse(String(init?.body ?? "{}")) as { text: string }).text);
-        return Response.json({ ok: true });
-      }
-      return Response.json({ ok: true });
-    });
-    await worker.scheduled(createScheduledController({ cron: "*/5 * * * *" }), TEST_ENV, createExecutionContext());
-    expect(sent.some((m) => m.includes("Фокус (25 мин) завершён: Написать отчёт"))).toBe(true);
+    const yPrev = await apiReq("/api/yearly?year=2025");
+    expect(yPrev.status).toBe(200);
+    expect(((await yPrev.json()) as { items: Array<{ yearlyTotal: number }> }).items[0]?.yearlyTotal).toBe(0);
   });
 });

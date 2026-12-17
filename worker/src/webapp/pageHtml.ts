@@ -1,6 +1,7 @@
 import { WEBAPP_CSS } from "./pageCss";
 import { WEBAPP_JS_APP } from "./pageJs";
 import { WEBAPP_JS_VIEWS } from "./pageJsViews";
+import { WEBAPP_JS_YEARLY } from "./pageJsYearly";
 
 export const WEBAPP_CSP =
   "default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; " +
@@ -22,6 +23,7 @@ export function renderWebAppHtml(): string {
   <div id="toast" class="toast" hidden></div>
   <script>(function(){ "use strict";
 ${WEBAPP_JS_VIEWS}
+${WEBAPP_JS_YEARLY}
 ${WEBAPP_JS_APP}
   })();</script>
 </body>

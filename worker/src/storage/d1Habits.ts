@@ -5,11 +5,13 @@ interface HabitRow {
   id: number;
   user_id: number;
   title: string;
+  unit: string | null;
+  default_value: number;
   created_at: string;
 }
 
 const MAX_HABIT_TITLE_LEN = 120;
-const STREAK_LOOKBACK_DAYS = 365;
+export const STREAK_LOOKBACK_DAYS = 365;
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 
 /** Shifts a validated YYYY-MM-DD calendar date by `deltaDays` in UTC without DST drift. */
@@ -127,30 +129,38 @@ export async function listHabitsForDateD1(
   const minDate = shiftCalendarDate(validToday, -STREAK_LOOKBACK_DAYS);
   const [habitsRes, logsRes] = await Promise.all([
     db
-      .prepare("SELECT id, user_id, title, created_at FROM habits WHERE user_id = ? AND active = 1 ORDER BY id ASC")
+      .prepare("SELECT id, user_id, title, unit, default_value, created_at FROM habits WHERE user_id = ? AND active = 1 ORDER BY id ASC")
       .bind(userId)
       .all<HabitRow>(),
     db
       .prepare(
-        "SELECT habit_id, local_date FROM habit_logs WHERE user_id = ? AND local_date <= ? AND local_date >= ?",
+        "SELECT habit_id, local_date, value FROM habit_logs WHERE user_id = ? AND local_date <= ? AND local_date >= ?",
       )
       .bind(userId, validToday, minDate)
-      .all<{ habit_id: number; local_date: string }>(),
+      .all<{ habit_id: number; local_date: string; value: number }>(),
   ]);
 
   const datesByHabit = new Map<number, string[]>();
+  const todayValueByHabit = new Map<number, number>();
   for (const log of logsRes.results ?? []) {
     const arr = datesByHabit.get(log.habit_id);
     if (arr) arr.push(log.local_date);
     else datesByHabit.set(log.habit_id, [log.local_date]);
+    if (log.local_date === validToday) {
+      todayValueByHabit.set(log.habit_id, Number(log.value ?? 1));
+    }
   }
 
   return (habitsRes.results ?? []).map((h) => {
     const dates = datesByHabit.get(h.id) ?? [];
+    const todayValue = todayValueByHabit.get(h.id) ?? 0;
     return {
       id: h.id,
       userId: h.user_id,
       title: h.title,
+      unit: h.unit ?? null,
+      defaultValue: Math.max(1, Number(h.default_value ?? 1)),
+      todayValue,
       doneToday: dates.includes(validToday),
       streak: computeHabitStreak(dates, validToday),
       createdAt: h.created_at,
@@ -167,9 +177,9 @@ export async function toggleHabitD1(
 ): Promise<ToggleHabitResult> {
   const validToday = validateTaskDate(todayDate);
   const owned = await db
-    .prepare("SELECT 1 AS ok FROM habits WHERE id = ? AND user_id = ? AND active = 1")
+    .prepare("SELECT default_value FROM habits WHERE id = ? AND user_id = ? AND active = 1")
     .bind(habitId, userId)
-    .first<{ ok: number }>();
+    .first<{ default_value: number }>();
   if (!owned) return { found: false, doneToday: false, streak: 0 };
 
   const existing = await db
@@ -183,9 +193,10 @@ export async function toggleHabitD1(
       .bind(habitId, userId, validToday)
       .run();
   } else {
+    const val = Math.max(1, Number(owned.default_value ?? 1));
     await db
-      .prepare("INSERT OR IGNORE INTO habit_logs (habit_id, user_id, local_date, done_at) VALUES (?, ?, ?, ?)")
-      .bind(habitId, userId, validToday, toUtcIso(nowIso))
+      .prepare("INSERT OR IGNORE INTO habit_logs (habit_id, user_id, local_date, value, done_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(habitId, userId, validToday, val, toUtcIso(nowIso))
       .run();
   }
 

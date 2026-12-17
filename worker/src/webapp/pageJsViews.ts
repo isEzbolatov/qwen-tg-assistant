@@ -1,4 +1,4 @@
-/** Strict DOM-only (no innerHTML) single-screen view builders for the Telegram Mini App. */
+/** Strict DOM-only view builders for the Telegram Mini App (daily stepper + tasks). */
 export const WEBAPP_JS_VIEWS = `
 function el(tag, cls, text) {
   var node = document.createElement(tag);
@@ -21,13 +21,6 @@ function formatRuDate(isoDate) {
   return formatted.charAt(0).toUpperCase() + formatted.slice(1);
 }
 
-function formatCountdown(endsAtIso) {
-  var sec = Math.max(0, Math.ceil((Date.parse(endsAtIso) - Date.now()) / 1000));
-  var m = String(Math.floor(sec / 60)).padStart(2, "0");
-  var s = String(sec % 60).padStart(2, "0");
-  return { sec: sec, label: m + ":" + s };
-}
-
 function renderHeader(root, state, actions) {
   var habits = state.data.habits || [];
   var tasks = state.data.tasks || [];
@@ -43,39 +36,27 @@ function renderHeader(root, state, actions) {
 
   var hdr = el("div", "hdr");
   hdr.appendChild(el("div", "hdr-title", formatRuDate(state.data.todayDate)));
-
-  var meta = el("div", "hdr-meta");
-  var minsBtn = el("button", "pill-toggle", "Фокус: " + state.focusMins + "м");
-  minsBtn.type = "button";
-  minsBtn.addEventListener("click", actions.cycleFocusMins);
-  meta.appendChild(minsBtn);
-  meta.appendChild(el("span", "", doneCount + "/" + total + " (" + pct + "%)"));
-  hdr.appendChild(meta);
+  hdr.appendChild(el("div", "hdr-meta", doneCount + "/" + total + " (" + pct + "%)"));
   root.appendChild(hdr);
 
-  var track = el("div", "pbar-track");
-  var fill = el("div", "pbar-fill");
-  fill.style.width = pct + "%";
-  track.appendChild(fill);
-  root.appendChild(track);
-
-  if (state.data.activeFocus) {
-    var focus = state.data.activeFocus;
-    var cd = formatCountdown(focus.endsAtIso);
-    var fbar = el("div", "focus-bar");
-    fbar.appendChild(el("div", "focus-title", "🎯 " + focus.title));
-    var right = el("div", "row-actions");
-    var tEl = el("span", "focus-timer", cd.label);
-    tEl.id = "activeFocusClock";
-    right.appendChild(tEl);
-    var cancelBtn = el("button", "del-btn", "✕");
-    cancelBtn.type = "button";
-    cancelBtn.setAttribute("aria-label", "Отменить фокус");
-    cancelBtn.addEventListener("click", actions.cancelFocus);
-    right.appendChild(cancelBtn);
-    fbar.appendChild(right);
-    root.appendChild(fbar);
+  if (state.view === "plan") {
+    var track = el("div", "pbar-track");
+    var fill = el("div", "pbar-fill");
+    fill.style.width = pct + "%";
+    track.appendChild(fill);
+    root.appendChild(track);
   }
+
+  var tabs = el("div", "tabs");
+  var bPlan = el("button", "tab-btn" + (state.view === "plan" ? " active" : ""), "План");
+  bPlan.type = "button";
+  bPlan.addEventListener("click", function () { actions.setView("plan"); });
+  var bYearly = el("button", "tab-btn" + (state.view === "yearly" ? " active" : ""), "Итоги года");
+  bYearly.type = "button";
+  bYearly.addEventListener("click", function () { actions.setView("yearly"); });
+  tabs.appendChild(bPlan);
+  tabs.appendChild(bYearly);
+  root.appendChild(tabs);
 }
 
 function renderSectionHeader(root, title, done, total) {
@@ -105,12 +86,35 @@ function renderDailySection(root, state, actions) {
       var row = el("div", "row");
       var mainBtn = el("button", "row-main");
       mainBtn.type = "button";
-      mainBtn.addEventListener("click", function () { actions.toggleHabit(habit.id); });
+      mainBtn.addEventListener("click", function () { actions.toggleHabit(habit); });
       mainBtn.appendChild(el("span", "chk" + (habit.doneToday ? " done" : ""), habit.doneToday ? "✓" : ""));
       mainBtn.appendChild(el("div", "row-title" + (habit.doneToday ? " done" : ""), habit.title));
       row.appendChild(mainBtn);
 
       var acts = el("div", "row-actions");
+      if (habit.unit) {
+        var displayVal = habit.doneToday
+          ? habit.todayValue
+          : (state.draftValues[habit.id] || habit.defaultValue || 1);
+        var stepper = el("div", "stepper");
+        var minusBtn = el("button", "step-btn", "−");
+        minusBtn.type = "button";
+        minusBtn.setAttribute("aria-label", "Уменьшить");
+        minusBtn.addEventListener("click", function () { actions.stepHabit(habit, -1); });
+
+        var valEl = el("span", "step-val", displayVal + " " + habit.unit);
+
+        var plusBtn = el("button", "step-btn", "+");
+        plusBtn.type = "button";
+        plusBtn.setAttribute("aria-label", "Увеличить");
+        plusBtn.addEventListener("click", function () { actions.stepHabit(habit, 1); });
+
+        stepper.appendChild(minusBtn);
+        stepper.appendChild(valEl);
+        stepper.appendChild(plusBtn);
+        acts.appendChild(stepper);
+      }
+
       if (habit.streak > 0) acts.appendChild(el("span", "streak-badge", "🔥 " + habit.streak));
       var del = el("button", "del-btn", "×");
       del.type = "button";
@@ -149,7 +153,6 @@ function renderTodaySection(root, state, actions) {
     return;
   }
 
-  var activeFocus = state.data.activeFocus;
   for (var j = 0; j < tasks.length; j++) {
     (function (task) {
       var isDone = task.status === "done";
@@ -173,22 +176,6 @@ function renderTodaySection(root, state, actions) {
       row.appendChild(mainBtn);
 
       var acts = el("div", "row-actions");
-      if (!isDone) {
-        var isRunning = activeFocus && activeFocus.taskId === task.id;
-        var fBtn = el(
-          "button",
-          "focus-pill" + (isRunning ? " running" : ""),
-          isRunning ? formatCountdown(activeFocus.endsAtIso).label : "▶ " + state.focusMins + "м"
-        );
-        fBtn.type = "button";
-        if (isRunning) fBtn.setAttribute("data-focus-pill", "1");
-        fBtn.addEventListener("click", function () {
-          if (isRunning) actions.cancelFocus();
-          else actions.startFocus(task.id);
-        });
-        acts.appendChild(fBtn);
-      }
-
       var del = el("button", "del-btn", "×");
       del.type = "button";
       del.setAttribute("aria-label", "Удалить задачу");

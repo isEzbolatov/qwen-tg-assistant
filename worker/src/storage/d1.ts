@@ -1,3 +1,4 @@
+import * as d1HabitMetrics from "./d1HabitMetrics";
 import * as d1Habits from "./d1Habits";
 import * as d1Msgs from "./d1Messages";
 import * as d1Tasks from "./d1Tasks";
@@ -10,6 +11,8 @@ import {
   type CheckinSlot,
   type ConsolidationRecord,
   type HabitWithStatus,
+  type HabitYearlySummary,
+  type LogHabitResult,
   type MemoryCategory,
   type MemoryRecord,
   type ReminderInterval,
@@ -20,6 +23,7 @@ import {
   type TodayTasksSnapshot,
   type ToggleHabitResult,
   type ToggleTaskResult,
+  type YearlySummarySnapshot,
 } from "./models";
 
 export { buildFtsMatchQuery };
@@ -208,6 +212,12 @@ export class D1Storage implements Storage {
 
   toggleHabit = (userId: number, habitId: number, todayDate: string, nowIso?: string): Promise<ToggleHabitResult> =>
     d1Habits.toggleHabitD1(this.db, userId, habitId, todayDate, nowIso);
+
+  logHabitValue = (userId: number, habitId: number, todayDate: string, value: number, nowIso?: string): Promise<LogHabitResult> =>
+    d1HabitMetrics.logHabitValueD1(this.db, userId, habitId, todayDate, value, nowIso);
+
+  getYearlyHabitSummary = (userId: number, year: number, todayDate: string): Promise<YearlySummarySnapshot> =>
+    d1HabitMetrics.getYearlyHabitSummaryD1(this.db, userId, year, todayDate);
 
   deleteHabit = (userId: number, habitId: number): Promise<boolean> =>
     d1Habits.deleteHabitD1(this.db, userId, habitId);
